@@ -10,3 +10,12 @@ logs/
 
 # OS generated files
 .DS_Store
+
+build/
+cpp_core/
+data/
+tests/
+.github/
+.pytest_cache/
+models/
+pgdata/
