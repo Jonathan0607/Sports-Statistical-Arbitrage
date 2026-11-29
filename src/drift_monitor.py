@@ -45,12 +45,38 @@ DEFAULT_MONITORED_FEATURES: Tuple[str, ...] = (
     "roll_touches",
 )
 
+STRATIFIED_MONITORED_FEATURES: Tuple[str, ...] = (
+    "roll_stat",
+    "roll_stat_var",
+    "roll_residual",
+)
+
 DEFAULT_REFERENCE_STATS_PATH = os.getenv(
     "DRIFT_REFERENCE_STATS_PATH", "models/registry/reference_stats.json"
 )
 DEFAULT_TELEMETRY_DB_URL = os.getenv(
     "DRIFT_TELEMETRY_URI", "sqlite:///logs/prediction_telemetry.sqlite"
 )
+
+
+def enable_sqlite_wal(engine: sqlalchemy.Engine) -> None:
+    """Enables SQLite WAL journal mode and a 5s busy timeout for file-backed SQLite engines."""
+    if getattr(engine, "_wal_listener_attached", False):
+        return
+    url_str = str(engine.url)
+    if not url_str.startswith("sqlite:///") or url_str == "sqlite:///:memory:":
+        return
+
+    @sqlalchemy.event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL;")
+            cursor.execute("PRAGMA busy_timeout=5000;")
+        finally:
+            cursor.close()
+
+    setattr(engine, "_wal_listener_attached", True)
 
 
 class DriftAction(str, Enum):
@@ -64,7 +90,7 @@ class DriftThresholds:
     """Configurable alert and circuit-breaker thresholds."""
 
     min_settled_samples: int = 30
-    min_covariate_samples: int = 30
+    min_covariate_samples: int = 100
     warn_ece: float = 0.06
     critical_ece: float = 0.12
     warn_brier: float = 0.26
@@ -78,6 +104,8 @@ class DriftThresholds:
     warn_ks_pvalue: float = 0.01
     critical_ks_pvalue: float = 0.001
     ks_critical_min_stat: float = 0.20
+    warn_only_on_zero_settled: bool = True
+    min_critical_covariate_features: int = 2
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -205,6 +233,57 @@ def compute_psi(
     return max(0.0, psi)
 
 
+def _compute_bin_distribution(
+    vals: np.ndarray,
+    *,
+    n_bins: int = 10,
+    max_sample_size: int = 1000,
+    rng: Optional[np.random.Generator] = None,
+) -> Dict[str, Any]:
+    """Builds histogram quantiles, proportions, and subsampled distribution stats."""
+    quantiles = np.linspace(0.0, 1.0, n_bins + 1)
+    edges = np.quantile(vals, quantiles)
+    unique_edges = np.unique(edges)
+    if len(unique_edges) < 3:
+        vmin, vmax = float(np.min(vals)), float(np.max(vals))
+        if abs(vmax - vmin) < 1e-9:
+            edges = np.linspace(vmin - 0.5, vmax + 0.5, n_bins + 1)
+        else:
+            edges = np.linspace(vmin, vmax, n_bins + 1)
+    else:
+        for i in range(1, len(edges)):
+            if edges[i] <= edges[i - 1]:
+                edges[i] = edges[i - 1] + 1e-6
+
+    hist_edges = edges.copy()
+    hist_edges[0] = -np.inf
+    hist_edges[-1] = np.inf
+    counts, _ = np.histogram(vals, bins=hist_edges)
+    props = (counts.astype(float) / max(1, int(np.sum(counts)))).tolist()
+
+    generator = rng or np.random.default_rng(42)
+    if len(vals) > max_sample_size:
+        idx = generator.choice(len(vals), size=max_sample_size, replace=False)
+        sample = vals[idx].tolist()
+    else:
+        sample = vals.tolist()
+
+    std_val = float(np.std(vals))
+    n_unique = int(len(np.unique(vals)))
+    return {
+        "count": int(len(vals)),
+        "mean": float(np.mean(vals)),
+        "std": std_val,
+        "min": float(np.min(vals)),
+        "max": float(np.max(vals)),
+        "n_unique": n_unique,
+        "degenerate": bool(std_val < 1e-9 or n_unique < 3),
+        "bin_edges": [float(x) for x in edges],
+        "bin_proportions": [float(x) for x in props],
+        "sample": [float(x) for x in sample],
+    }
+
+
 def build_reference_stats(
     df: pd.DataFrame,
     features: Sequence[str] = DEFAULT_MONITORED_FEATURES,
@@ -213,8 +292,10 @@ def build_reference_stats(
     seed: int = 42,
     output_path: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    stratify_col: Optional[str] = None,
+    stratified_features: Sequence[str] = STRATIFIED_MONITORED_FEATURES,
 ) -> Dict[str, Any]:
-    """Builds serialized reference distribution quantiles and subsamples for PSI + KS drift checks."""
+    """Builds serialized reference distribution quantiles and optional per-target stratifications."""
     rng = np.random.default_rng(seed)
     feature_stats: Dict[str, Any] = {}
 
@@ -225,45 +306,34 @@ def build_reference_stats(
         vals = vals[np.isfinite(vals)]
         if len(vals) < 10:
             continue
+        feature_stats[col] = _compute_bin_distribution(
+            vals, n_bins=n_bins, max_sample_size=max_sample_size, rng=rng
+        )
 
-        quantiles = np.linspace(0.0, 1.0, n_bins + 1)
-        edges = np.quantile(vals, quantiles)
-        # Ensure strictly increasing bin edges when distributions are tied/zero-heavy
-        unique_edges = np.unique(edges)
-        if len(unique_edges) < 3:
-            vmin, vmax = float(np.min(vals)), float(np.max(vals))
-            if abs(vmax - vmin) < 1e-9:
-                edges = np.linspace(vmin - 0.5, vmax + 0.5, n_bins + 1)
-            else:
-                edges = np.linspace(vmin, vmax, n_bins + 1)
-        else:
-            # Perturb ties monotonically if some quantiles collapse
-            for i in range(1, len(edges)):
-                if edges[i] <= edges[i - 1]:
-                    edges[i] = edges[i - 1] + 1e-6
+    resolved_strat_col = stratify_col
+    if resolved_strat_col is None:
+        for candidate in ("stat_key", "target_key"):
+            if candidate in df.columns:
+                resolved_strat_col = candidate
+                break
 
-        hist_edges = edges.copy()
-        hist_edges[0] = -np.inf
-        hist_edges[-1] = np.inf
-        counts, _ = np.histogram(vals, bins=hist_edges)
-        props = (counts.astype(float) / max(1, int(np.sum(counts)))).tolist()
-
-        if len(vals) > max_sample_size:
-            idx = rng.choice(len(vals), size=max_sample_size, replace=False)
-            sample = vals[idx].tolist()
-        else:
-            sample = vals.tolist()
-
-        feature_stats[col] = {
-            "count": int(len(vals)),
-            "mean": float(np.mean(vals)),
-            "std": float(np.std(vals)),
-            "min": float(np.min(vals)),
-            "max": float(np.max(vals)),
-            "bin_edges": [float(x) for x in edges],
-            "bin_proportions": [float(x) for x in props],
-            "sample": [float(x) for x in sample],
-        }
+    by_target: Dict[str, Dict[str, Any]] = {}
+    if resolved_strat_col and resolved_strat_col in df.columns:
+        strat_cols = [c for c in stratified_features if c in df.columns and c in features]
+        if strat_cols:
+            grouped = df.groupby(df[resolved_strat_col].astype(str), sort=True)
+            for target_val, sub_df in grouped:
+                target_entry: Dict[str, Any] = {}
+                for col in strat_cols:
+                    vals = pd.to_numeric(sub_df[col], errors="coerce").dropna().to_numpy(dtype=float)
+                    vals = vals[np.isfinite(vals)]
+                    if len(vals) < 10:
+                        continue
+                    target_entry[col] = _compute_bin_distribution(
+                        vals, n_bins=n_bins, max_sample_size=max_sample_size, rng=rng
+                    )
+                if target_entry:
+                    by_target[str(target_val)] = target_entry
 
     payload: Dict[str, Any] = {
         "generated_at": _utc_now().isoformat(),
@@ -271,6 +341,9 @@ def build_reference_stats(
         "metadata": metadata or {},
         "features": feature_stats,
     }
+    if by_target:
+        payload["by_target"] = by_target
+
     if output_path:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         with open(output_path, "w") as f:
@@ -302,8 +375,11 @@ class DriftMonitor:
 
             engine_kwargs["connect_args"] = {"check_same_thread": False}
             engine_kwargs["poolclass"] = StaticPool
+        elif self.db_url.startswith("sqlite:///"):
+            engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 5.0}
 
         self.engine = sqlalchemy.create_engine(self.db_url, **engine_kwargs)
+        enable_sqlite_wal(self.engine)
         self.metadata = sqlalchemy.MetaData()
         self.telemetry_table = sqlalchemy.Table(
             "prediction_telemetry",
@@ -322,9 +398,22 @@ class DriftMonitor:
             sqlalchemy.Column("realized_value", sqlalchemy.Float, nullable=True),
             sqlalchemy.Column("realized_hit", sqlalchemy.Integer, nullable=True),
         )
+        self.control_table = sqlalchemy.Table(
+            "drift_control_state",
+            self.metadata,
+            sqlalchemy.Column("state_key", sqlalchemy.String(64), primary_key=True),
+            sqlalchemy.Column("value_json", sqlalchemy.Text, nullable=False),
+            sqlalchemy.Column("updated_at", sqlalchemy.String(64), nullable=False),
+        )
         self.metadata.create_all(self.engine)
 
-        self.thresholds = thresholds or DriftThresholds()
+        if thresholds is not None:
+            self.thresholds = thresholds
+        else:
+            env_min_cov = os.getenv("DRIFT_MIN_COVARIATE_SAMPLES")
+            self.thresholds = DriftThresholds(
+                min_covariate_samples=int(env_min_cov) if env_min_cov else DriftThresholds.min_covariate_samples
+            )
         self.discord_webhook_url = discord_webhook_url or os.getenv("DISCORD_DRIFT_WEBHOOK_URL") or os.getenv("DISCORD_WEBHOOK_URL")
 
         self.reference_stats_path = reference_stats_path
@@ -345,9 +434,85 @@ class DriftMonitor:
             logger.warning(f"Failed loading drift reference stats from {path}: {exc}")
         return {"features": {}}
 
+    def _get_control_value(self, key: str) -> Optional[Any]:
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                sqlalchemy.select(self.control_table.c.value_json).where(
+                    self.control_table.c.state_key == key
+                )
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row[0])
+        except Exception:
+            return row[0]
+
+    def _set_control_value(self, key: str, value: Any) -> None:
+        now_iso = _utc_now().isoformat()
+        payload = json.dumps(value, default=str)
+        with self.engine.begin() as conn:
+            existing = conn.execute(
+                sqlalchemy.select(self.control_table.c.state_key).where(
+                    self.control_table.c.state_key == key
+                )
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    self.control_table.insert().values(
+                        state_key=key,
+                        value_json=payload,
+                        updated_at=now_iso,
+                    )
+                )
+            else:
+                conn.execute(
+                    self.control_table.update()
+                    .where(self.control_table.c.state_key == key)
+                    .values(value_json=payload, updated_at=now_iso)
+                )
+
     def set_manual_fallback(self, enabled: Optional[bool]) -> None:
         self._manual_fallback_override = enabled
         self._last_report = None
+
+    def reset_drift_window(
+        self,
+        reset_at: Optional[datetime] = None,
+        *,
+        clear_manual_override: bool = True,
+        reason: str = "operator_window_reset",
+    ) -> str:
+        """Advances the persistent telemetry window start timestamp so stale spikes cannot deadlock."""
+        reset_iso = _to_iso_utc(reset_at or _utc_now())
+        self._set_control_value("window_reset_at", reset_iso)
+        self._set_control_value("last_reset_reason", str(reason))
+        if clear_manual_override:
+            self._manual_fallback_override = None
+        self._last_report = None
+        return reset_iso
+
+    def clear_circuit_breaker(self, reason: str = "operator_reset") -> Dict[str, Any]:
+        """Resets the active drift window/override and re-evaluates drift immediately."""
+        self.reset_drift_window(reason=reason, clear_manual_override=True)
+        return self.evaluate_drift()
+
+    def purge_telemetry(
+        self,
+        before: Optional[datetime] = None,
+        *,
+        unsettled_only: bool = False,
+    ) -> int:
+        """Deletes matching rows from prediction_telemetry (e.g., synthetic test pollution)."""
+        stmt = self.telemetry_table.delete()
+        if before is not None:
+            stmt = stmt.where(self.telemetry_table.c.timestamp < _to_iso_utc(before))
+        if unsettled_only:
+            stmt = stmt.where(self.telemetry_table.c.realized_value.is_(None))
+        with self.engine.begin() as conn:
+            res = conn.execute(stmt)
+        self._last_report = None
+        return int(res.rowcount or 0)
 
     def log_predictions(self, records: List[Dict[str, Any]]) -> List[str]:
         if not records:
@@ -461,6 +626,157 @@ class DriftMonitor:
             self._last_report = None
             return True
 
+    @staticmethod
+    def _is_degenerate_ref(ref_info: Dict[str, Any]) -> bool:
+        """Returns True when a reference distribution lacks variance or distinct support."""
+        if not isinstance(ref_info, dict) or not ref_info:
+            return True
+        if ref_info.get("degenerate") is True:
+            return True
+        std_val = ref_info.get("std")
+        if std_val is not None:
+            try:
+                if float(std_val) < 1e-9:
+                    return True
+            except (TypeError, ValueError):
+                return True
+        ref_sample = np.asarray(ref_info.get("sample", []), dtype=float)
+        ref_sample = ref_sample[np.isfinite(ref_sample)]
+        if len(ref_sample) > 0:
+            if float(np.std(ref_sample)) < 1e-9 or int(len(np.unique(ref_sample))) < 3:
+                return True
+        edges = np.asarray(ref_info.get("bin_edges", []), dtype=float)
+        edges = edges[np.isfinite(edges)]
+        if len(edges) >= 2:
+            if abs(float(edges[-1]) - float(edges[0])) < 1e-9 or int(len(np.unique(edges))) < 3:
+                return True
+        return False
+
+    @staticmethod
+    def _extract_snapshot_game_date(snap: Dict[str, Any], raw_ts: Any) -> str:
+        explicit = snap.get("game_date")
+        if explicit:
+            return str(explicit)[:10]
+        raw_s = str(raw_ts or "")
+        return raw_s[:10] if len(raw_s) >= 10 else _utc_now().strftime("%Y-%m-%d")
+
+    def _deduplicated_covariate_frame(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Parses non-empty feature snapshots and deduplicates by (player_id, game_date, stat_key)."""
+        if df.empty:
+            return pd.DataFrame()
+        records_parsed: List[Dict[str, Any]] = []
+        seen_keys: set[Tuple[str, str, str]] = set()
+        # fetch_recent_predictions orders DESC by timestamp so first seen per key is latest
+        for row in df.to_dict(orient="records"):
+            raw = row.get("feature_snapshot_json")
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except Exception:
+                continue
+            if not isinstance(parsed, dict) or len(parsed) == 0:
+                continue
+            pid = str(row.get("player_id") or parsed.get("player_id") or "")
+            stat_key = str(row.get("stat_key") or "")
+            game_date = self._extract_snapshot_game_date(parsed, row.get("timestamp"))
+            dedup_key = (pid, game_date, stat_key)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            merged = dict(parsed)
+            merged["_stat_key"] = stat_key
+            records_parsed.append(merged)
+        return pd.DataFrame(records_parsed) if records_parsed else pd.DataFrame()
+
+    def _evaluate_feature_drift(
+        self,
+        *,
+        feat_name: str,
+        ref_info: Dict[str, Any],
+        snap_df: pd.DataFrame,
+        by_target: Dict[str, Dict[str, Any]],
+        min_samples: int,
+    ) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """Computes PSI and KS for one feature; returns (stats_dict, skipped_degenerate)."""
+        use_stratified = (
+            feat_name in STRATIFIED_MONITORED_FEATURES
+            and bool(by_target)
+            and "_stat_key" in snap_df.columns
+        )
+        if use_stratified:
+            valid_targets = {
+                t
+                for t, t_map in by_target.items()
+                if feat_name in t_map and not self._is_degenerate_ref(t_map[feat_name])
+            }
+            if valid_targets:
+                sub = snap_df[snap_df["_stat_key"].astype(str).isin(valid_targets)].copy()
+                if feat_name in sub.columns:
+                    sub["_val"] = pd.to_numeric(sub[feat_name], errors="coerce")
+                    sub = sub[sub["_val"].notna() & np.isfinite(sub["_val"].to_numpy(dtype=float))]
+                    if len(sub) < min_samples:
+                        return None, False
+                    curr_vals = sub["_val"].to_numpy(dtype=float)
+                    # Build composition-matched reference mixture matching live stat_key proportions
+                    rng = np.random.default_rng(42)
+                    n_total = len(sub)
+                    ref_chunks: List[np.ndarray] = []
+                    for t_key, grp in sub.groupby(sub["_stat_key"].astype(str), sort=True):
+                        t_sample = np.asarray(by_target[t_key][feat_name].get("sample", []), dtype=float)
+                        t_sample = t_sample[np.isfinite(t_sample)]
+                        if len(t_sample) == 0:
+                            continue
+                        n_draw = max(len(grp), int(round(1000 * len(grp) / n_total)))
+                        replace = n_draw > len(t_sample)
+                        ref_chunks.append(rng.choice(t_sample, size=n_draw, replace=replace))
+                    if ref_chunks:
+                        matched_ref = np.concatenate(ref_chunks)
+                        if float(np.std(matched_ref)) >= 1e-9 and len(np.unique(matched_ref)) >= 3:
+                            matched_dist = _compute_bin_distribution(matched_ref, n_bins=10, max_sample_size=1000, rng=rng)
+                            psi_val = compute_psi(matched_dist["bin_proportions"], matched_dist["bin_edges"], curr_vals)
+                            ks_res = stats.ks_2samp(matched_ref, curr_vals)
+                            return {
+                                "psi": round(psi_val, 6),
+                                "ks_stat": round(float(ks_res.statistic), 6),
+                                "ks_pvalue": float(ks_res.pvalue),
+                                "current_mean": round(float(np.mean(curr_vals)), 6),
+                                "reference_mean": round(float(matched_dist["mean"]), 6),
+                                "sample_count": int(len(curr_vals)),
+                                "stratified": True,
+                            }, False
+
+        if self._is_degenerate_ref(ref_info):
+            return None, True
+        if feat_name not in snap_df.columns:
+            return None, False
+        curr_vals = pd.to_numeric(snap_df[feat_name], errors="coerce").dropna().to_numpy(dtype=float)
+        curr_vals = curr_vals[np.isfinite(curr_vals)]
+        if len(curr_vals) < min_samples:
+            return None, False
+
+        psi_val = compute_psi(
+            ref_info.get("bin_proportions", []),
+            ref_info.get("bin_edges", []),
+            curr_vals,
+        )
+        ref_sample = np.asarray(ref_info.get("sample", []), dtype=float)
+        ref_sample = ref_sample[np.isfinite(ref_sample)]
+        if len(ref_sample) >= 5:
+            ks_res = stats.ks_2samp(ref_sample, curr_vals)
+            ks_stat = float(ks_res.statistic)
+            ks_pval = float(ks_res.pvalue)
+        else:
+            ks_stat = 0.0
+            ks_pval = 1.0
+
+        return {
+            "psi": round(psi_val, 6),
+            "ks_stat": round(ks_stat, 6),
+            "ks_pvalue": float(ks_pval),
+            "current_mean": round(float(np.mean(curr_vals)), 6),
+            "reference_mean": round(float(ref_info.get("mean", 0.0)), 6),
+            "sample_count": int(len(curr_vals)),
+        }, False
+
     def fetch_recent_predictions(
         self,
         window_days: int = 7,
@@ -470,6 +786,9 @@ class DriftMonitor:
     ) -> pd.DataFrame:
         now_dt = reference_now or _utc_now()
         cutoff_iso = (now_dt - timedelta(days=max(1, int(window_days)))).astimezone(timezone.utc).isoformat()
+        window_reset_at = self._get_control_value("window_reset_at")
+        if window_reset_at:
+            cutoff_iso = max(cutoff_iso, str(window_reset_at))
         stmt = (
             sqlalchemy.select(self.telemetry_table)
             .where(self.telemetry_table.c.timestamp >= cutoff_iso)
@@ -539,58 +858,42 @@ class DriftMonitor:
                 calibration["log_loss"] = round(ll_val, 6)
                 calibration["bins"] = bin_details
 
-        # Covariate drift (PSI + two-sample KS p-value)
+        # Covariate drift (deduplicated per (player_id, game_date, stat_key), excluding empty cold-start snapshots)
         ref_features = (self.reference_stats or {}).get("features", {})
+        by_target = (self.reference_stats or {}).get("by_target", {})
         cov_details: Dict[str, Any] = {}
+        skipped_degenerate: List[str] = []
         psi_values: List[float] = []
         ks_pvalues: List[float] = []
         ks_stats: List[float] = []
 
-        if total_predictions >= self.thresholds.min_covariate_samples and ref_features:
-            snapshots: List[Dict[str, Any]] = []
-            for raw in df["feature_snapshot_json"].tolist():
-                try:
-                    parsed = json.loads(raw) if isinstance(raw, str) else (raw or {})
-                    if isinstance(parsed, dict):
-                        snapshots.append(parsed)
-                except Exception:
-                    continue
-            snap_df = pd.DataFrame(snapshots) if snapshots else pd.DataFrame()
-            for feat_name, ref_info in ref_features.items():
-                if feat_name not in snap_df.columns:
-                    continue
-                curr_vals = pd.to_numeric(snap_df[feat_name], errors="coerce").dropna().to_numpy(dtype=float)
-                curr_vals = curr_vals[np.isfinite(curr_vals)]
-                if len(curr_vals) < self.thresholds.min_covariate_samples:
-                    continue
-                psi_val = compute_psi(
-                    ref_info.get("bin_proportions", []),
-                    ref_info.get("bin_edges", []),
-                    curr_vals,
-                )
-                ref_sample = np.asarray(ref_info.get("sample", []), dtype=float)
-                if len(ref_sample) >= 5:
-                    ks_res = stats.ks_2samp(ref_sample, curr_vals)
-                    ks_stat = float(ks_res.statistic)
-                    ks_pval = float(ks_res.pvalue)
-                else:
-                    ks_stat = 0.0
-                    ks_pval = 1.0
+        snap_df = self._deduplicated_covariate_frame(df) if ref_features else pd.DataFrame()
+        unique_cov_count = int(len(snap_df))
 
-                psi_values.append(psi_val)
-                ks_pvalues.append(ks_pval)
-                ks_stats.append(ks_stat)
-                cov_details[feat_name] = {
-                    "psi": round(psi_val, 6),
-                    "ks_stat": round(ks_stat, 6),
-                    "ks_pvalue": float(ks_pval),
-                    "current_mean": round(float(np.mean(curr_vals)), 6),
-                    "reference_mean": round(float(ref_info.get("mean", 0.0)), 6),
-                    "sample_count": int(len(curr_vals)),
-                }
+        if unique_cov_count >= self.thresholds.min_covariate_samples and ref_features:
+            for feat_name, ref_info in ref_features.items():
+                stats_entry, is_degenerate = self._evaluate_feature_drift(
+                    feat_name=feat_name,
+                    ref_info=ref_info,
+                    snap_df=snap_df,
+                    by_target=by_target,
+                    min_samples=self.thresholds.min_covariate_samples,
+                )
+                if is_degenerate:
+                    skipped_degenerate.append(feat_name)
+                    continue
+                if stats_entry is None:
+                    continue
+                psi_values.append(stats_entry["psi"])
+                ks_pvalues.append(stats_entry["ks_pvalue"])
+                ks_stats.append(stats_entry["ks_stat"])
+                cov_details[feat_name] = stats_entry
 
         covariate_summary = {
+            "raw_predictions": total_predictions,
+            "unique_covariate_samples": unique_cov_count,
             "features_checked": len(cov_details),
+            "skipped_degenerate_reference": skipped_degenerate,
             "max_psi": round(max(psi_values), 6) if psi_values else None,
             "mean_psi": round(float(np.mean(psi_values)), 6) if psi_values else None,
             "min_ks_pvalue": float(min(ks_pvalues)) if ks_pvalues else None,
@@ -665,19 +968,18 @@ class DriftMonitor:
                         f"Meta-EWMA MAE delta={mae_delta:+.4f} >= warn={th.warn_mae_degradation:.4f}",
                     )
 
+        severe_cov_reasons: List[str] = []
         for feat_name, stats_dict in cov_details.items():
             psi_val = stats_dict["psi"]
             ks_pval = stats_dict["ks_pvalue"]
             ks_stat = stats_dict["ks_stat"]
             if psi_val >= th.critical_psi:
-                _escalate(
-                    DriftAction.CIRCUIT_BREAK_FALLBACK_EWMA,
-                    f"Covariate '{feat_name}' PSI={psi_val:.4f} >= critical_psi={th.critical_psi:.4f}",
+                severe_cov_reasons.append(
+                    f"Covariate '{feat_name}' PSI={psi_val:.4f} >= critical_psi={th.critical_psi:.4f}"
                 )
             elif ks_pval <= th.critical_ks_pvalue and (psi_val >= th.warn_psi or ks_stat >= th.ks_critical_min_stat):
-                _escalate(
-                    DriftAction.CIRCUIT_BREAK_FALLBACK_EWMA,
-                    f"Covariate '{feat_name}' KS p={ks_pval:.2e} <= critical={th.critical_ks_pvalue:.1e} (ks={ks_stat:.3f}, psi={psi_val:.3f})",
+                severe_cov_reasons.append(
+                    f"Covariate '{feat_name}' KS p={ks_pval:.2e} <= critical={th.critical_ks_pvalue:.1e} (ks={ks_stat:.3f}, psi={psi_val:.3f})"
                 )
             elif psi_val >= th.warn_psi or ks_pval <= th.warn_ks_pvalue:
                 _escalate(
@@ -685,12 +987,32 @@ class DriftMonitor:
                     f"Covariate '{feat_name}' drift warning (PSI={psi_val:.4f}, ks_p={ks_pval:.2e})",
                 )
 
+        if severe_cov_reasons:
+            if th.warn_only_on_zero_settled and settled_count == 0:
+                for msg in severe_cov_reasons:
+                    _escalate(
+                        DriftAction.WARN_RETRAIN,
+                        f"{msg} (downgraded to WARN_RETRAIN: settled_predictions=0)",
+                    )
+            elif len(severe_cov_reasons) < max(1, int(th.min_critical_covariate_features)):
+                for msg in severe_cov_reasons:
+                    _escalate(
+                        DriftAction.WARN_RETRAIN,
+                        f"{msg} (single-feature covariate spike; requires >= {th.min_critical_covariate_features} features or settled calibration degradation)",
+                    )
+            else:
+                for msg in severe_cov_reasons:
+                    _escalate(DriftAction.CIRCUIT_BREAK_FALLBACK_EWMA, msg)
+
         fallback_active = action == DriftAction.CIRCUIT_BREAK_FALLBACK_EWMA
         if self._manual_fallback_override is not None:
             fallback_active = bool(self._manual_fallback_override)
             if fallback_active and action != DriftAction.CIRCUIT_BREAK_FALLBACK_EWMA:
                 action = DriftAction.CIRCUIT_BREAK_FALLBACK_EWMA
                 reasons.append("Manual EWMA fallback override active")
+            elif not fallback_active and action == DriftAction.CIRCUIT_BREAK_FALLBACK_EWMA:
+                action = DriftAction.WARN_RETRAIN
+                reasons.append("Manual EWMA fallback override disabled")
 
         report = {
             "timestamp": _utc_now().isoformat(),

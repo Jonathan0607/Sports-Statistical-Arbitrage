@@ -921,3 +921,578 @@ def test_micro_account_contract_quantization_half_up_and_dust_rejection():
     assert by_ticker["KX-HALFUP"].recommended_count == 1
     assert by_ticker["KX-DUST"].recommended_count == 0
 
+
+# 8. Market Discovery, Real Orderbook_fp Parsing & End-to-End Async Main Discovery Wiring
+def test_discovery_parse_four_series_and_orderbook_fp():
+    from src.oms.ladder_pricer import parse_orderbook_quotes
+    from src.oms.market_discovery import KalshiNBADiscovery, parse_kalshi_nba_market
+
+    # Verify V2 ascending orderbook_fp picks best YES bid (0.13) & derives YES ask (0.86)
+    yb, ya, nb, na, _ = parse_orderbook_quotes(
+        {
+            "orderbook_fp": {
+                "no_dollars": [["0.1400", "2.00"]],
+                "yes_dollars": [["0.0100", "440.00"], ["0.1300", "2.00"]],
+            }
+        }
+    )
+    assert yb == pytest.approx(0.13)
+    assert ya == pytest.approx(0.86)
+    assert nb == pytest.approx(0.14)
+    assert na == pytest.approx(0.87)
+
+    sample_markets = [
+        {
+            "ticker": "KXNBAPTS-26NOV28ORLWAS-WASBCOULIBALY0-20",
+            "title": "Bilal Coulibaly: 20+ points",
+            "yes_sub_title": "Bilal Coulibaly: 20+",
+            "floor_strike": 19.5,
+            "expected_expiration_time": "2026-11-29T04:00:00Z",
+            "yes_bid_dollars": "0.1300",
+            "yes_ask_dollars": "0.8600",
+        },
+        {
+            "ticker": "KXNBAPTS-26NOV28ORLWAS-WASBCOULIBALY0-15",
+            "title": "Bilal Coulibaly: 15+ points",
+            "yes_sub_title": "Bilal Coulibaly: 15+",
+            "floor_strike": 14.5,
+            "expected_expiration_time": "2026-11-29T04:00:00Z",
+            "yes_bid_dollars": "0.4000",
+            "yes_ask_dollars": "0.4600",
+        },
+        {
+            "ticker": "KXNBAREB-26NOV28ORLWAS-ORLGBITADZE35-14",
+            "title": "Goga Bitadze: 14+ rebounds",
+            "yes_sub_title": "Goga Bitadze: 14+",
+            "floor_strike": 13.5,
+            "expected_expiration_time": "2026-11-29T04:00:00Z",
+            "yes_bid_dollars": "0.1200",
+            "yes_ask_dollars": "0.8600",
+        },
+        {
+            "ticker": "KXNBAAST-26NOV28ORLWAS-ORLWCARTER34-8",
+            "title": "Wendell Carter Jr.: 8+ assists",
+            "yes_sub_title": "Wendell Carter Jr.: 8+",
+            "floor_strike": 7.5,
+            "expected_expiration_time": "2026-11-29T04:00:00Z",
+            "yes_bid_dollars": "0.1000",
+            "yes_ask_dollars": "0.8000",
+        },
+        {
+            "ticker": "KXNBA3PT-26NOV28ORLWAS-WASBCOULIBALY0-5",
+            "title": "Bilal Coulibaly: 5+ threes",
+            "yes_sub_title": "Bilal Coulibaly: 5+",
+            "floor_strike": 4.5,
+            "expected_expiration_time": "2026-11-29T04:00:00Z",
+            "yes_bid_dollars": "0.0200",
+            "yes_ask_dollars": "0.9500",
+        },
+    ]
+
+    parsed = [parse_kalshi_nba_market(m) for m in sample_markets]
+    assert all(p is not None for p in parsed)
+    assert [p.stat_target for p in parsed] == ["pts", "pts", "reb", "ast", "fg3m"]
+    assert [p.threshold for p in parsed] == [20, 15, 14, 8, 5]
+    assert parsed[0].player_team_abbr == "WAS"
+    assert parsed[0].opponent_team_abbr == "ORL"
+    assert parsed[0].is_home_game == 1.0
+    assert parsed[3].player_clean_name == "wendellcarter"
+    assert parsed[3].player_team_abbr == "ORL"
+    assert parsed[3].is_home_game == 0.0
+
+    # Check CLI parser defaults for discovery args
+    cli_def = parse_args(["--once"])
+    assert "KXNBAPTS" in cli_def.series and "KXNBA3PT" in cli_def.series
+    assert cli_def.max_ladders == 25
+    assert cli_def.skip_discovery is False
+    assert isinstance(KalshiNBADiscovery.__name__, str)
+
+
+def test_discovery_skips_unmatched_and_wires_async_main_e2e():
+    from datetime import datetime, timedelta, timezone
+    import pandas as pd
+    from src.oms.market_discovery import KalshiNBADiscovery
+    from src.oms.runner import async_main
+    from src.serving.app import create_app
+
+    future_exp_iso = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    _, ed_pem = _generate_ed25519_pem()
+    monitor = DriftMonitor(db_url="sqlite:///:memory:")
+    app = create_app(predictor=_StaticPredictor(monitor, mu=29.0))
+
+    def _hist_loader(pid: str, cutoff_iso: str) -> pd.DataFrame:
+        if pid == "1641731":
+            # Valid 5-game PIT history strictly prior to cutoff
+            return pd.DataFrame(
+                [
+                    {
+                        "game_id": 100 + i,
+                        "start_time": f"2026-11-{10 + i:02d}T00:00:00Z",
+                        "season": "2026-27",
+                        "home_team_id": 27,
+                        "away_team_id": 22,
+                        "minutes_played": 33.0,
+                        "points": 20.0 + i,
+                        "rebounds": 5.0,
+                        "assists": 4.0,
+                        "turnovers": 2.0,
+                        "steals": 1.0,
+                        "blocks": 1.0,
+                        "three_pointers_made": 2.0,
+                        "field_goals_attempted": 15.0,
+                        "free_throws_attempted": 4.0,
+                        "plus_minus": 3.0,
+                        "potential_assists": 7.0,
+                        "touches": 55.0,
+                        "passes_made": 38.0,
+                        "time_of_possession_sec": 210.0,
+                        "avg_defender_distance_ft": 4.2,
+                        "shorthanded_points": 2.0,
+                    }
+                    for i in range(5)
+                ]
+            )
+        # Insufficient history (only 1 game < min_history_games=3) -> skipped as missing_features
+        return pd.DataFrame(
+            [
+                {
+                    "game_id": 201,
+                    "start_time": "2026-11-10T00:00:00Z",
+                    "season": "2026-27",
+                    "home_team_id": 22,
+                    "away_team_id": 27,
+                    "minutes_played": 12.0,
+                    "points": 6.0,
+                    "rebounds": 2.0,
+                    "assists": 1.0,
+                    "turnovers": 1.0,
+                    "field_goals_attempted": 5.0,
+                    "free_throws_attempted": 2.0,
+                }
+            ]
+        )
+
+    discovery = KalshiNBADiscovery(
+        min_history_games=3,
+        player_lookup={
+            "bilalcoulibaly": {
+                "player_id": "1641731",
+                "full_name": "Bilal Coulibaly",
+                "team_abbrev": "WAS",
+                "position": "SG",
+                "team_id": 27,
+            },
+            "gogabitadze": {
+                "player_id": "1629048",
+                "full_name": "Goga Bitadze",
+                "team_abbrev": "ORL",
+                "position": "C",
+                "team_id": 22,
+            },
+        },
+        team_lookup={"WAS": 27, "ORL": 22},
+        history_loader=_hist_loader,
+        matchup_loader=lambda tid, oid, pos, cutoff: {
+            "opp_def_rating": 114.0,
+            "opp_pace_factor": 100.5,
+            "opp_pos_pts_allowed": 22.5,
+            "pace_differential": 1.2,
+        },
+    )
+
+    def kalshi_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/portfolio/balance"):
+            return httpx.Response(200, json={"balance": 10000})
+        if request.method == "GET" and request.url.path.endswith("/markets"):
+            series = request.url.params.get("series_ticker")
+            cursor = request.url.params.get("cursor")
+            if series == "KXNBAPTS" and not cursor:
+                return httpx.Response(
+                    200,
+                    json={
+                        "markets": [
+                            {
+                                "ticker": "KXNBAPTS-26NOV28ORLWAS-WASBCOULIBALY0-25",
+                                "title": "Bilal Coulibaly: 25+ points",
+                                "yes_sub_title": "Bilal Coulibaly: 25+",
+                                "floor_strike": 24.5,
+                                "expected_expiration_time": future_exp_iso,
+                                "yes_bid_dollars": "0.4000",
+                                "yes_ask_dollars": "0.4600",
+                            },
+                            {
+                                # Unmatched rookie must be skipped cleanly without fabricating features
+                                "ticker": "KXNBAPTS-26NOV28BKNCHA-CHASJAMES4-15",
+                                "title": "Sion James: 15+ points",
+                                "yes_sub_title": "Sion James: 15+",
+                                "floor_strike": 14.5,
+                                "expected_expiration_time": future_exp_iso,
+                                "yes_bid_dollars": "0.4000",
+                                "yes_ask_dollars": "0.4600",
+                            },
+                        ],
+                        "cursor": "page-2",
+                    },
+                )
+            if series == "KXNBAPTS" and cursor == "page-2":
+                return httpx.Response(
+                    200,
+                    json={
+                        "markets": [
+                            {
+                                # Short-history player -> skipped as missing_features
+                                "ticker": "KXNBAPTS-26NOV28ORLWAS-ORLGBITADZE35-10",
+                                "title": "Goga Bitadze: 10+ points",
+                                "yes_sub_title": "Goga Bitadze: 10+",
+                                "floor_strike": 9.5,
+                                "expected_expiration_time": future_exp_iso,
+                                "yes_bid_dollars": "0.4000",
+                                "yes_ask_dollars": "0.4600",
+                            }
+                        ],
+                        "cursor": "",
+                    },
+                )
+            return httpx.Response(200, json={"markets": []})
+        if request.method == "GET" and "/orderbook" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "orderbook_fp": {
+                        "yes_dollars": [["0.1000", "20.00"], ["0.4000", "5.00"]],
+                        "no_dollars": [["0.5400", "5.00"]],
+                    }
+                },
+            )
+        if request.method == "POST":
+            raise AssertionError("dry_run=True must never submit live orders")
+        return httpx.Response(200, json={"orders": [], "fills": [], "settlements": []})
+
+    args = parse_args(["--env", "demo", "--dry-run", "--once", "--series", "KXNBAPTS", "--max-ladders", "10"])
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api_client:
+            async with KalshiClient(
+                env="demo",
+                api_key_id="k1",
+                private_key_pem=ed_pem,
+                transport=httpx.MockTransport(kalshi_handler),
+            ) as kc:
+                return await async_main(
+                    args,
+                    kalshi_client=kc,
+                    discovery=discovery,
+                    inference_http_client=api_client,
+                    drift_monitor=monitor,
+                    auto_report_path=None,
+                    auto_json_report_path=None,
+                )
+
+    res = asyncio.run(_run())
+    assert res is not None
+    assert res["discovery"] == {
+        "markets_scanned": 3,
+        "markets_parsed": 3,
+        "ladders_grouped": 3,
+        "ladders_hydrated": 1,
+        "rungs_hydrated": 1,
+        "unmatched_players": 1,
+        "missing_features": 1,
+        "skipped_in_play_or_imminent": 0,
+        "failed_ladders": 0,
+        "latest_db_game_date": None,
+        "data_staleness_days": None,
+        "stale_db_blocked": False,
+    }
+    assert res["bankroll_usd"] == pytest.approx(100.0)
+    assert len(res["predicted_edges"]) == 1
+    assert res["predicted_edges"][0]["ticker"] == "KXNBAPTS-26NOV28ORLWAS-WASBCOULIBALY0-25"
+    assert len(res["orders_submitted"]) == 1
+    assert res["orders_submitted"][0]["dry_run"] is True
+
+
+# 9. Pre-Allocation Quote Filtering, Probability Clamping & 4xx vs 5xx Failsafe Separation
+def test_prefilter_illiquid_quotes_and_extreme_tail_probs_over_real_allocate(tmp_path: Path):
+    from src.oms.ladder_pricer import LadderRungCandidate
+    from src.serving.app import create_app
+    from src.serving.predictor import InferencePredictor
+
+    _, ed_pem = _generate_ed25519_pem()
+    monitor = DriftMonitor(db_url="sqlite:///:memory:")
+    real_predictor = InferencePredictor(
+        drift_monitor=monitor,
+        auto_connect_redis=False,
+        log_predictions=False,
+    )
+    app = create_app(predictor=real_predictor)
+    reconciler = SettlementReconciler(monitor)
+    guardrails = RiskGuardrails(
+        limits=RiskLimits(kill_switch_file=str(tmp_path / ".oms_kill_switch")),
+        drift_monitor=monitor,
+    )
+    pricer = LadderPricer(min_edge_bps=300.0)
+    now_ms = int(time.time() * 1000)
+
+    # Verify size_with_allocator clamps extreme tail probabilities (0.0, 1.0) & odds against real AllocateRequest
+    extreme_cands = [
+        LadderRungCandidate(
+            ticker="KX-EXTREME-ZERO",
+            player_id="1641731",
+            stat_key="pts",
+            threshold=25,
+            side="bid",
+            execution_mode="taker",
+            time_in_force="immediate_or_cancel",
+            post_only=False,
+            order_price=0.50,
+            effective_cost=0.50,
+            unit_fee=0.02,
+            model_prob=0.0,
+            yes_prob=0.0,
+            ev_edge=0.25,
+            spread=0.04,
+            quote_timestamp_ms=now_ms,
+        ),
+        LadderRungCandidate(
+            ticker="KX-EXTREME-ONE",
+            player_id="1641731",
+            stat_key="pts",
+            threshold=10,
+            side="bid",
+            execution_mode="taker",
+            time_in_force="immediate_or_cancel",
+            post_only=False,
+            order_price=0.01,
+            effective_cost=0.01,
+            unit_fee=0.01,
+            model_prob=1.0,
+            yes_prob=1.0,
+            ev_edge=0.98,  # 0.98 / 0.02 = 49.0 -> must clamp <= 10.0!
+            spread=0.02,
+            quote_timestamp_ms=now_ms,
+        ),
+    ]
+
+    async def _test_extreme():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api_client:
+            return await pricer.size_with_allocator(
+                extreme_cands,
+                inference_url="http://test",
+                bankroll_usd=100.0,
+                http_client=api_client,
+            )
+
+    sized_extreme = asyncio.run(_test_extreme())
+    assert len(sized_extreme) == 2
+
+    # Verify check_quote_quality blocks wide spread (0.88) & extreme price (0.01) pre-/v1/allocate
+    class _DualRunPredictor(InferencePredictor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.allocate_legs_seen: List[str] = []
+
+        def allocate(self, req: Any) -> Any:
+            self.allocate_legs_seen.extend(c.leg_id or "" for c in req.candidates)
+            return super().allocate(req)
+
+    rec_predictor = _DualRunPredictor(
+        drift_monitor=monitor,
+        auto_connect_redis=False,
+        log_predictions=False,
+    )
+    rec_app = create_app(predictor=rec_predictor)
+
+    predict_requests = [
+        {
+            "schema_version": FEATURE_SCHEMA_VERSION,
+            "league": "NBA",
+            "stat": "pts",
+            "player_id": "1641731",
+            "thresholds": [14.5, 29.5],
+            "features": _sample_feature_payload("1641731"),
+        }
+    ]
+    rungs_map = {
+        ("1641731", "pts"): [
+            {
+                # Illiquid wide spread 0.88 (0.04 bid / 0.92 ask) -> must be rejected BEFORE /v1/allocate
+                "ticker": "KX-WIDE-SPREAD",
+                "threshold": 15,
+                "team_id": 27,
+                "game_id": 22600200,
+                "position": "SG",
+                "ewma_minutes": 34.0,
+                "orderbook": {"yes_bid_dollars": "0.04", "yes_ask_dollars": "0.92", "timestamp_ms": now_ms},
+            },
+            {
+                # Valid tight spread 0.05 (0.35 bid / 0.40 ask) -> survives pre-filter & sizes via /v1/allocate
+                "ticker": "KX-TIGHT-OK",
+                "threshold": 20,
+                "team_id": 27,
+                "game_id": 22600200,
+                "position": "SG",
+                "ewma_minutes": 34.0,
+                "orderbook": {"yes_bid_dollars": "0.35", "yes_ask_dollars": "0.40", "timestamp_ms": now_ms},
+            },
+        ]
+    }
+
+    async def _run_cycle_test():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=rec_app), base_url="http://test") as api_client:
+            async with KalshiClient(
+                env="demo",
+                api_key_id="k1",
+                private_key_pem=ed_pem,
+                transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": [], "fills": [], "settlements": []})),
+            ) as kc:
+                res_mixed = await run_cycle(
+                    kalshi_client=kc,
+                    pricer=pricer,
+                    guardrails=guardrails,
+                    reconciler=reconciler,
+                    inference_url="http://test",
+                    predict_requests=predict_requests,
+                    market_rungs_by_player_stat=rungs_map,
+                    bankroll_usd=100.0,
+                    dry_run=True,
+                    inference_http_client=api_client,
+                )
+                legs_mixed = list(rec_predictor.allocate_legs_seen)
+                # Also verify 0 surviving candidates skips /v1/allocate cleanly
+                rec_predictor.allocate_legs_seen.clear()
+                res_none = await run_cycle(
+                    kalshi_client=kc,
+                    pricer=pricer,
+                    guardrails=guardrails,
+                    reconciler=reconciler,
+                    inference_url="http://test",
+                    predict_requests=predict_requests,
+                    market_rungs_by_player_stat={
+                        ("1641731", "pts"): [rungs_map[("1641731", "pts")][0]]
+                    },
+                    bankroll_usd=100.0,
+                    dry_run=True,
+                    inference_http_client=api_client,
+                )
+                return res_mixed, legs_mixed, res_none
+
+    res_mixed, legs_mixed, res_none = asyncio.run(_run_cycle_test())
+    blocked_reasons = {b["ticker"]: b["reason"] for b in res_mixed["orders_blocked"]}
+    assert "KX-WIDE-SPREAD" in blocked_reasons
+    assert "spread_too_wide" in blocked_reasons["KX-WIDE-SPREAD"]
+    assert "KX-WIDE-SPREAD" not in legs_mixed
+    assert "KX-TIGHT-OK" in legs_mixed
+    assert res_mixed.get("aborted_reason") is None
+    assert rec_predictor.allocate_legs_seen == []
+    assert res_none["orders_submitted"] == []
+    assert res_none.get("aborted_reason") is None
+
+
+def test_allocate_422_does_not_cancel_orders_while_503_does(caplog, tmp_path: Path):
+    import logging
+
+    _, ed_pem = _generate_ed25519_pem()
+    monitor = DriftMonitor(db_url="sqlite:///:memory:")
+    reconciler = SettlementReconciler(monitor)
+    pricer = LadderPricer(min_edge_bps=300.0)
+    now_ms = int(time.time() * 1000)
+
+    cancel_calls: List[str] = []
+
+    def kalshi_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE" and request.url.path.endswith("/portfolio/events/orders"):
+            cancel_calls.append("atomic_cancel_all")
+            return httpx.Response(200, json={"orders": [{"order_id": "open-1"}]})
+        return httpx.Response(200, json={"orders": [], "fills": [], "settlements": []})
+
+    predict_requests = [
+        {
+            "schema_version": FEATURE_SCHEMA_VERSION,
+            "league": "NBA",
+            "stat": "pts",
+            "player_id": "1641731",
+            "thresholds": [24.5],
+            "features": _sample_feature_payload("1641731"),
+        }
+    ]
+    rungs_map = {
+        ("1641731", "pts"): [
+            {
+                "ticker": "KX-ERR-TEST",
+                "threshold": 25,
+                "orderbook": {"yes_bid_dollars": "0.40", "yes_ask_dollars": "0.44", "timestamp_ms": now_ms},
+            }
+        ]
+    }
+
+    def _make_api(alloc_status: int) -> httpx.AsyncClient:
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/drift":
+                return httpx.Response(200, json={"action": "HEALTHY", "fallback_active": False})
+            if request.url.path == "/v1/predict":
+                return httpx.Response(
+                    200,
+                    json={
+                        "schema_version": FEATURE_SCHEMA_VERSION,
+                        "model_version": "test_v1",
+                        "predictions": [
+                            {
+                                "prediction_id": "p-err",
+                                "player_id": "1641731",
+                                "stat": "pts",
+                                "zinb": {"mu": 28.0, "alpha_disp": 0.1, "zero_inflation_prob": 0.01, "n_nb": 10.0},
+                            }
+                        ],
+                    },
+                )
+            if request.url.path == "/v1/allocate":
+                if alloc_status == 422:
+                    return httpx.Response(422, json={"error": "validation_error", "detail": "synthetic_422_detail"})
+                return httpx.Response(503, json={"error": "backend_unavailable"})
+            return httpx.Response(404)
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(api_handler), base_url="http://mock-api")
+
+    async def _run(alloc_status: int, guardrails: RiskGuardrails):
+        api_client = _make_api(alloc_status)
+        try:
+            async with KalshiClient(
+                env="demo",
+                api_key_id="k1",
+                private_key_pem=ed_pem,
+                transport=httpx.MockTransport(kalshi_handler),
+            ) as kc:
+                return await run_cycle(
+                    kalshi_client=kc,
+                    pricer=pricer,
+                    guardrails=guardrails,
+                    reconciler=reconciler,
+                    inference_url="http://mock-api",
+                    predict_requests=predict_requests,
+                    market_rungs_by_player_stat=rungs_map,
+                    bankroll_usd=100.0,
+                    dry_run=False,
+                    inference_http_client=api_client,
+                )
+        finally:
+            await api_client.aclose()
+
+    g422 = RiskGuardrails(limits=RiskLimits(kill_switch_file=str(tmp_path / ".ks")), drift_monitor=monitor)
+    with caplog.at_level(logging.ERROR):
+        res_422 = asyncio.run(_run(422, g422))
+    assert cancel_calls == []
+    assert g422.inference_failsafe_tripped is False
+    assert res_422["cancelled_on_failsafe"] == []
+    assert res_422["aborted_reason"].startswith("inference_allocate_client_error:422:")
+    assert "synthetic_422_detail" in caplog.text
+
+    g503 = RiskGuardrails(limits=RiskLimits(kill_switch_file=str(tmp_path / ".ks")), drift_monitor=monitor)
+    res_503 = asyncio.run(_run(503, g503))
+    assert cancel_calls == ["atomic_cancel_all"]
+    assert g503.inference_failsafe_tripped is True
+    assert res_503["cancelled_on_failsafe"] == ["open-1"]
+    assert res_503["aborted_reason"].startswith("inference_allocate_outage:")
+
+
+

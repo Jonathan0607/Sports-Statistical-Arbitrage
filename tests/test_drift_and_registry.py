@@ -159,6 +159,7 @@ class TestDriftMonitorAndCircuitBreaker:
         monitor = DriftMonitor(
             db_url=f"sqlite:///{tmp_path}/cov_drift.sqlite",
             reference_stats=ref,
+            thresholds=DriftThresholds(min_covariate_samples=30, warn_only_on_zero_settled=False),
             discord_webhook_url="https://discord.com/api/webhooks/mock-drift",
         )
         ids = []
@@ -202,6 +203,7 @@ class TestDriftMonitorAndCircuitBreaker:
         monitor = DriftMonitor(
             db_url=f"sqlite:///{tmp_path}/serving_drift.sqlite",
             reference_stats=ref,
+            thresholds=DriftThresholds(min_covariate_samples=30, warn_only_on_zero_settled=False),
         )
         predictor = InferencePredictor(
             model_dir="models/wf_fold2",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 import numpy as np
@@ -54,8 +54,28 @@ def zinb_survival_at_least(
     return float(np.clip(1.0 - cdf, 1e-6, 1.0 - 1e-6))
 
 
+def _best_bid_from_levels(levels: Any) -> Optional[float]:
+    """Extracts the highest bid price in [0, 1] from ascending or descending Kalshi book levels."""
+    if not levels:
+        return None
+    prices: List[float] = []
+    for lvl in levels:
+        if not isinstance(lvl, (list, tuple)) or len(lvl) < 1:
+            continue
+        raw_s = str(lvl[0]).strip()
+        if not raw_s:
+            continue
+        val = float(raw_s)
+        if "." not in raw_s and val > 1.0:
+            val /= 100.0
+        elif val > 1.0:
+            val /= 100.0
+        prices.append(val)
+    return max(prices) if prices else None
+
+
 def parse_orderbook_quotes(book: Dict[str, Any]) -> Tuple[float, float, float, float, int]:
-    """Normalizes Kalshi market summary or L2 orderbook payload into YES/NO top-of-book floats."""
+    """Normalizes Kalshi market summary or V2 L2 orderbook_fp/orderbook payload into [0, 1] quotes."""
     now_ms = int(time.time() * 1000)
     ts_ms = int(book.get("quote_timestamp_ms") or book.get("timestamp_ms") or now_ms)
 
@@ -69,25 +89,33 @@ def parse_orderbook_quotes(book: Dict[str, Any]) -> Tuple[float, float, float, f
     no_bid = _f(book.get("no_bid_dollars")) or _f(book.get("best_no_bid"))
     no_ask = _f(book.get("no_ask_dollars")) or _f(book.get("best_no_ask"))
 
+    ob_fp = book.get("orderbook_fp")
+    if isinstance(ob_fp, dict):
+        fp_yes_bid = _best_bid_from_levels(ob_fp.get("yes_dollars"))
+        fp_no_bid = _best_bid_from_levels(ob_fp.get("no_dollars"))
+        if fp_yes_bid is not None:
+            yes_bid = fp_yes_bid
+        if fp_no_bid is not None:
+            no_bid = fp_no_bid
+
     ob = book.get("orderbook")
     if isinstance(ob, dict):
-        yes_lvls = ob.get("yes") or []
-        no_lvls = ob.get("no") or []
-        if yes_bid is None and yes_lvls:
-            raw_p = float(yes_lvls[0][0])
-            yes_bid = raw_p / 100.0 if raw_p > 1.0 else raw_p
-        if no_bid is None and no_lvls:
-            raw_p = float(no_lvls[0][0])
-            no_bid = raw_p / 100.0 if raw_p > 1.0 else raw_p
+        ob_yes_bid = _best_bid_from_levels(ob.get("yes") or ob.get("yes_dollars"))
+        ob_no_bid = _best_bid_from_levels(ob.get("no") or ob.get("no_dollars"))
+        if yes_bid is None and ob_yes_bid is not None:
+            yes_bid = ob_yes_bid
+        if no_bid is None and ob_no_bid is not None:
+            no_bid = ob_no_bid
 
-    if yes_bid is None and no_ask is not None:
-        yes_bid = round(1.0 - no_ask, 4)
+    # Cross-derive asks from reciprocal bids when L2 orderbook supplies bid ladders
     if yes_ask is None and no_bid is not None:
         yes_ask = round(1.0 - no_bid, 4)
-    if no_bid is None and yes_ask is not None:
-        no_bid = round(1.0 - yes_ask, 4)
     if no_ask is None and yes_bid is not None:
         no_ask = round(1.0 - yes_bid, 4)
+    if yes_bid is None and no_ask is not None:
+        yes_bid = round(1.0 - no_ask, 4)
+    if no_bid is None and yes_ask is not None:
+        no_bid = round(1.0 - yes_ask, 4)
 
     return (
         float(yes_bid or 0.0),
@@ -304,9 +332,11 @@ class LadderPricer:
         zero_inflation_prob: float,
         rungs: List[Dict[str, Any]],
         prediction_id: Optional[str] = None,
+        quote_quality_fn: Optional[Callable[[LadderRungCandidate], Any]] = None,
     ) -> List[LadderRungCandidate]:
         """Selects optimal non-dominated execution candidates exceeding min_edge_bps across ladder rungs."""
         best_per_rung: List[LadderRungCandidate] = []
+        rejected_by_quote: List[LadderRungCandidate] = []
         for rung in rungs:
             evaluated = self.evaluate_rung(
                 ticker=str(rung["ticker"]),
@@ -329,11 +359,19 @@ class LadderPricer:
             eligible = [c for c in evaluated if c.ev_edge >= self.min_edge_dollars]
             if not eligible:
                 continue
+            if quote_quality_fn is not None:
+                ok_eligible = [c for c in eligible if quote_quality_fn(c).approved]
+                pool = ok_eligible if ok_eligible else eligible
+            else:
+                pool = eligible
             # Prefer highest net EV edge; tie-break toward passive maker to minimize spread crossing
-            best = max(eligible, key=lambda c: (round(c.ev_edge, 6), 1 if c.execution_mode == "maker" else 0))
-            best_per_rung.append(best)
+            best = max(pool, key=lambda c: (round(c.ev_edge, 6), 1 if c.execution_mode == "maker" else 0))
+            if quote_quality_fn is not None and not quote_quality_fn(best).approved:
+                rejected_by_quote.append(best)
+            else:
+                best_per_rung.append(best)
 
-        # Prune strictly dominated rungs within the same side (lower prob AND higher/equal total cost)
+        # Prune strictly dominated rungs within quote-valid legs so illiquid rungs never hide valid ones
         non_dominated: List[LadderRungCandidate] = []
         for cand in sorted(best_per_rung, key=lambda c: c.ev_edge, reverse=True):
             c_total_cost = cand.effective_cost + cand.unit_fee
@@ -346,7 +384,7 @@ class LadderPricer:
                         break
             if not dominated:
                 non_dominated.append(cand)
-        return non_dominated
+        return non_dominated + rejected_by_quote
 
     async def size_with_allocator(
         self,
@@ -365,46 +403,81 @@ class LadderPricer:
             raise ValueError(f"bankroll_usd must be positive, got {bankroll_usd!r}.")
         resolved_bankroll = float(bankroll_usd)
 
-        req_payload = {
-            "schema_version": FEATURE_SCHEMA_VERSION,
-            "league": "NBA",
-            "bankroll_usd": resolved_bankroll,
-            "kelly_fraction": float(kelly_fraction),
-            "max_bankroll_fraction": float(max_bankroll_fraction),
-            "candidates": [
+        req_candidates = []
+        for c in candidates:
+            unit_outlay = max(float(c.effective_cost) + float(c.unit_fee), 1e-4)
+            prob_clamped = float(np.clip(float(c.model_prob), 1e-4, 1.0 - 1e-4))
+            odds_clamped = float(np.clip(1.0 / unit_outlay, 1.0001, 1000.0))
+            edge_clamped = float(np.clip(float(c.ev_edge) / unit_outlay, -1.0, 10.0))
+            line_val = float(np.clip(float(c.threshold) - 0.5, 0.0, 200.0))
+            ewma_min = (
+                float(np.clip(float(c.ewma_minutes), 0.0, 65.0))
+                if c.ewma_minutes is not None
+                else None
+            )
+            vac_usg = (
+                float(np.clip(float(c.vacated_usage), 0.0, 2.0))
+                if c.vacated_usage is not None
+                else None
+            )
+            opp_pace = (
+                float(np.clip(float(c.opp_pace_factor), 1e-3, 200.0))
+                if c.opp_pace_factor is not None
+                else None
+            )
+            team_str = (
+                float(np.clip(float(c.team_strength), -100.0, 100.0))
+                if c.team_strength is not None
+                else None
+            )
+            req_candidates.append(
                 {
-                    "leg_id": c.ticker,
-                    "player_id": c.player_id,
+                    "leg_id": str(c.ticker),
+                    "player_id": str(c.player_id) or "unknown",
                     "team_id": c.team_id,
                     "game_id": c.game_id,
-                    "stat": c.stat_key,
+                    "stat": str(c.stat_key) or "points",
                     "side": "Over" if c.side == "bid" else "Under",
-                    "marginal_prob": float(np.clip(c.model_prob, 1e-4, 1.0 - 1e-4)),
-                    "payout_odds": float(1.0 / max(c.effective_cost + c.unit_fee, 1e-4)),
-                    "expected_edge": float(c.ev_edge / max(c.effective_cost + c.unit_fee, 1e-4)),
-                    "line": float(c.threshold) - 0.5,
+                    "marginal_prob": prob_clamped,
+                    "payout_odds": odds_clamped,
+                    "expected_edge": edge_clamped,
+                    "line": line_val,
                     "position": c.position,
-                    "ewma_minutes": c.ewma_minutes,
-                    "vacated_usage": c.vacated_usage,
-                    "opp_pace_factor": c.opp_pace_factor,
-                    "team_strength": c.team_strength,
+                    "ewma_minutes": ewma_min,
+                    "vacated_usage": vac_usg,
+                    "opp_pace_factor": opp_pace,
+                    "team_strength": team_str,
                 }
-                for c in candidates
-            ],
-        }
+            )
+
+        # Enforce AllocateRequest max_length=100 by batching safely if needed
+        dollar_stakes: List[float] = []
+        kelly_weights: List[float] = []
+
+        async def _post_chunk(client: httpx.AsyncClient, chunk: List[Dict[str, Any]]) -> None:
+            payload = {
+                "schema_version": FEATURE_SCHEMA_VERSION,
+                "league": "NBA",
+                "bankroll_usd": resolved_bankroll,
+                "kelly_fraction": float(kelly_fraction),
+                "max_bankroll_fraction": float(max_bankroll_fraction),
+                "candidates": chunk,
+            }
+            resp = await client.post(f"{inference_url.rstrip('/')}/v1/allocate", json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+            dollar_stakes.extend(float(x) for x in body.get("dollar_stakes", []))
+            kw_raw = body.get("allocations", body.get("kelly_weights", []))
+            kelly_weights.extend(float(x) for x in kw_raw)
 
         if http_client is not None:
-            resp = await http_client.post(f"{inference_url.rstrip('/')}/v1/allocate", json=req_payload)
-            resp.raise_for_status()
-            alloc_body = resp.json()
+            for start in range(0, len(req_candidates), 100):
+                await _post_chunk(http_client, req_candidates[start : start + 100])
         else:
             async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.post(f"{inference_url.rstrip('/')}/v1/allocate", json=req_payload)
-                resp.raise_for_status()
-                alloc_body = resp.json()
+                for start in range(0, len(req_candidates), 100):
+                    await _post_chunk(client, req_candidates[start : start + 100])
 
-        dollar_stakes = alloc_body.get("dollar_stakes", [])
-        kelly_weights = alloc_body.get("allocations", alloc_body.get("kelly_weights", []))
         sized: List[LadderRungCandidate] = []
         for idx, cand in enumerate(candidates):
             dollars = float(dollar_stakes[idx]) if idx < len(dollar_stakes) else 0.0

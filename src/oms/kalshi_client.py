@@ -36,6 +36,10 @@ class KalshiAPIError(RuntimeError):
         self.body = body
 
 
+class KalshiAmbiguousWriteError(KalshiAPIError):
+    """Raised when a non-idempotent POST write encounters a timeout or 5xx without blind retry."""
+
+
 class KalshiClient:
     """Async REST client for Kalshi Trade API v2 with sandbox-first enforcement."""
 
@@ -186,21 +190,26 @@ class KalshiClient:
         handle_conflict_idempotently: bool = False,
     ) -> Dict[str, Any]:
         client = await self._ensure_client()
+        method_u = method.upper()
+        is_post_write = method_u == "POST"
+        can_retry_transient = method_u in ("GET", "HEAD", "OPTIONS", "DELETE")
+
         rel_path = path if path.startswith("/") else f"/{path}"
         if rel_path.startswith(API_PREFIX):
             rel_path = rel_path[len(API_PREFIX) :] or "/"
 
         last_exc: Optional[Exception] = None
-        for attempt in range(self.max_retries + 1):
+        max_attempts = 1 if is_post_write else (self.max_retries + 1)
+        for attempt in range(max_attempts):
             headers: Dict[str, str] = {"Accept": "application/json"}
             if json_body is not None:
                 headers["Content-Type"] = "application/json"
             if authenticated:
-                headers.update(self.build_auth_headers(method, rel_path))
+                headers.update(self.build_auth_headers(method_u, rel_path))
 
             try:
                 resp = await client.request(
-                    method=method.upper(),
+                    method=method_u,
                     url=rel_path,
                     params=params,
                     json=json_body,
@@ -208,11 +217,22 @@ class KalshiClient:
                 )
             except httpx.RequestError as exc:
                 last_exc = exc
-                if attempt < self.max_retries:
+                if is_post_write:
+                    raise KalshiAmbiguousWriteError(
+                        0, f"Ambiguous POST network error calling {rel_path}: {exc}"
+                    ) from exc
+                if can_retry_transient and attempt < (max_attempts - 1):
                     delay = self.backoff_base_sec * (2 ** attempt) + self._rng.uniform(0.0, 0.1)
                     await asyncio.sleep(delay)
                     continue
                 raise KalshiAPIError(0, f"Network error calling {rel_path}: {exc}") from exc
+
+            if resp.status_code in (401, 403):
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = resp.text
+                raise KalshiAPIError(resp.status_code, str(body), body=body)
 
             if resp.status_code == 409 and handle_conflict_idempotently:
                 try:
@@ -226,12 +246,19 @@ class KalshiClient:
                     "response": parsed,
                 }
 
-            if resp.status_code == 429 or (500 <= resp.status_code < 600):
-                if attempt < self.max_retries:
+            if is_post_write and 500 <= resp.status_code < 600:
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = resp.text
+                raise KalshiAmbiguousWriteError(resp.status_code, str(body), body=body)
+
+            if can_retry_transient and (resp.status_code == 429 or resp.status_code in (500, 502, 503, 504)):
+                if attempt < (max_attempts - 1):
                     retry_after = resp.headers.get("Retry-After")
                     if retry_after is not None:
                         try:
-                            delay = max(0.0, float(retry_after))
+                            delay = min(10.0, max(0.0, float(retry_after)))
                         except ValueError:
                             delay = self.backoff_base_sec * (2 ** attempt)
                     else:
@@ -269,6 +296,34 @@ class KalshiClient:
         if cursor:
             params["cursor"] = cursor
         return await self._request("GET", "/markets", params=params, authenticated=False)
+
+    async def get_all_markets(
+        self,
+        *,
+        series_ticker: Optional[str] = None,
+        status: str = "open",
+        limit: int = 100,
+        max_pages: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """Fetches all pages of /markets via cursor pagination for a given series/status."""
+        results: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
+        for _ in range(max(1, int(max_pages))):
+            data = await self.get_markets(
+                series_ticker=series_ticker,
+                status=status,
+                limit=limit,
+                cursor=cursor,
+            )
+            batch = list(data.get("markets", []))
+            results.extend(batch)
+            next_cursor = data.get("cursor") or None
+            if not next_cursor or not batch or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return results
 
     @staticmethod
     def _normalize_market_price(
@@ -387,12 +442,28 @@ class KalshiClient:
             authenticated=True,
         )
 
-    async def get_open_orders(self, ticker: Optional[str] = None) -> List[Dict[str, Any]]:
-        params: Dict[str, Any] = {"status": "resting"}
+    async def get_orders(
+        self,
+        *,
+        status: Optional[str] = "resting",
+        ticker: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Fetches orders across all cursor pages for the requested status/ticker filter."""
+        extra: Dict[str, Any] = {}
+        if status:
+            extra["status"] = status
         if ticker:
-            params["ticker"] = ticker
-        data = await self._request("GET", "/portfolio/orders", params=params, authenticated=True)
-        return list(data.get("orders", []))
+            extra["ticker"] = ticker
+        return await self._paginate_portfolio(
+            "/portfolio/orders",
+            "orders",
+            extra_params=extra or None,
+            limit=limit,
+        )
+
+    async def get_open_orders(self, ticker: Optional[str] = None) -> List[Dict[str, Any]]:
+        return await self.get_orders(status="resting", ticker=ticker)
 
     async def cancel_all_open_orders(self, ticker: Optional[str] = None) -> List[str]:
         params = {"market_ticker": ticker} if ticker else None
@@ -425,30 +496,44 @@ class KalshiClient:
     async def get_balance(self) -> Dict[str, Any]:
         return await self._request("GET", "/portfolio/balance", authenticated=True)
 
-    async def get_positions(self, ticker: Optional[str] = None) -> List[Dict[str, Any]]:
-        params = {"ticker": ticker} if ticker else None
-        data = await self._request("GET", "/portfolio/positions", params=params, authenticated=True)
-        return list(data.get("market_positions", data.get("positions", [])))
+    async def get_positions(self, ticker: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        extra: Dict[str, Any] = {}
+        if ticker:
+            extra["ticker"] = ticker
+        return await self._paginate_portfolio(
+            "/portfolio/positions",
+            ("market_positions", "positions"),
+            extra_params=extra or None,
+            limit=limit,
+        )
 
     async def _paginate_portfolio(
         self,
         path: str,
-        item_key: str,
+        item_key: Union[str, tuple[str, ...]],
         *,
         min_ts: Optional[int] = None,
+        extra_params: Optional[Dict[str, Any]] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         cursor: Optional[str] = None
         seen_cursors: set[str] = set()
+        keys = (item_key,) if isinstance(item_key, str) else tuple(item_key)
         while True:
             params: Dict[str, Any] = {"limit": int(limit)}
+            if extra_params:
+                params.update(extra_params)
             if min_ts is not None:
                 params["min_ts"] = int(min_ts)
             if cursor:
                 params["cursor"] = cursor
             data = await self._request("GET", path, params=params, authenticated=True)
-            batch = list(data.get(item_key, []))
+            batch: List[Dict[str, Any]] = []
+            for k in keys:
+                if k in data and data[k] is not None:
+                    batch = list(data[k])
+                    break
             results.extend(batch)
             next_cursor = data.get("cursor") or None
             if not next_cursor or not batch or next_cursor in seen_cursors:

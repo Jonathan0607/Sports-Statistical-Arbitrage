@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import sqlalchemy
 
-from src.drift_monitor import DriftMonitor
+from src.drift_monitor import DriftMonitor, enable_sqlite_wal
 from src.oms.kalshi_client import KalshiClient
 
 logger = logging.getLogger("SettlementReconciler")
@@ -68,6 +68,7 @@ class SettlementReconciler:
     ):
         self.drift_monitor = drift_monitor
         self.engine = drift_monitor.engine
+        enable_sqlite_wal(self.engine)
         self.metadata = drift_monitor.metadata
         self.auto_report_path = auto_report_path
         self.auto_json_report_path = auto_json_report_path
@@ -254,6 +255,59 @@ class SettlementReconciler:
             ).mappings().first()
         return dict(row) if row else None
 
+    _OPEN_STATUSES: tuple[str, ...] = (
+        "pending",
+        "submitted",
+        "submitted_unknown",
+        "partially_filled",
+        "filled",
+    )
+
+    @staticmethod
+    def _extract_order_notional(order: Dict[str, Any]) -> Tuple[int, float]:
+        """Extracts remaining contract count and per-contract cost in [0, 1] from a Kalshi order dict."""
+        rem = order.get("remaining_count")
+        if rem is None:
+            rem = order.get("count") or 0
+        cnt = max(0, int(float(rem)))
+
+        side = str(order.get("side") or "yes").strip().lower()
+        if side in ("yes", "bid"):
+            raw_px = order.get("yes_price_dollars") or order.get("price")
+            if raw_px is None and order.get("yes_price") is not None:
+                raw_px = float(order["yes_price"]) / 100.0
+            cost = float(raw_px) if raw_px is not None else 0.50
+        else:
+            raw_px = order.get("no_price_dollars")
+            if raw_px is None and order.get("no_price") is not None:
+                raw_px = float(order["no_price"]) / 100.0
+            if raw_px is None:
+                yp = order.get("yes_price_dollars") or (
+                    float(order["yes_price"]) / 100.0 if order.get("yes_price") is not None else None
+                )
+                raw_px = (1.0 - float(yp)) if yp is not None else (order.get("price") or 0.50)
+            cost = float(raw_px)
+        if cost > 1.0:
+            cost /= 100.0
+        return cnt, max(0.0, min(1.0, cost))
+
+    @staticmethod
+    def _extract_position_notional(pos: Dict[str, Any]) -> Tuple[int, float]:
+        """Extracts absolute position contract count and total USD notional from Kalshi position dict."""
+        raw_cnt = pos.get("position")
+        if raw_cnt is None:
+            raw_cnt = pos.get("contracts") or 0
+        abs_cnt = abs(int(float(raw_cnt)))
+        if abs_cnt <= 0:
+            return 0, 0.0
+        for key in ("market_exposure_dollars", "position_cost_dollars", "total_cost_dollars"):
+            if pos.get(key) is not None and pos.get(key) != "":
+                return abs_cnt, max(0.0, abs(float(pos[key])))
+        for key in ("market_exposure", "position_cost", "total_traded"):
+            if pos.get(key) is not None and pos.get(key) != "":
+                return abs_cnt, max(0.0, abs(float(pos[key])) / 100.0)
+        return abs_cnt, abs_cnt * 0.50
+
     def get_exposure_snapshot(self) -> Dict[str, Any]:
         """Aggregates open market/total notional exposure and settled daily realized PnL."""
         today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -261,15 +315,25 @@ class SettlementReconciler:
             rows = conn.execute(sqlalchemy.select(self.orders_table)).mappings().all()
 
         by_ticker: Dict[str, float] = {}
+        filled_by_ticker: Dict[str, int] = {}
+        active_tickers: set[str] = set()
         total_exposure = 0.0
         realized_daily_pnl = 0.0
 
         for r in rows:
             status = r["status"]
-            if status in ("submitted", "partially_filled", "filled"):
-                cnt = int(r["filled_count"] or r["requested_count"])
+            ticker = str(r["ticker"])
+            if status in self._OPEN_STATUSES:
+                active_tickers.add(ticker)
+                if status == "filled":
+                    cnt = int(r["filled_count"] or r["requested_count"] or 0)
+                    filled_by_ticker[ticker] = filled_by_ticker.get(ticker, 0) + cnt
+                else:
+                    cnt = max(int(r["filled_count"] or 0), int(r["requested_count"] or 0))
+                    if status == "partially_filled":
+                        filled_by_ticker[ticker] = filled_by_ticker.get(ticker, 0) + int(r["filled_count"] or 0)
                 notional = cnt * float(r["effective_cost"])
-                by_ticker[r["ticker"]] = by_ticker.get(r["ticker"], 0.0) + notional
+                by_ticker[ticker] = by_ticker.get(ticker, 0.0) + notional
                 total_exposure += notional
             elif status == "settled" and r["realized_pnl"] is not None:
                 settled_ts = str(r["settled_at"] or "")
@@ -278,8 +342,173 @@ class SettlementReconciler:
 
         return {
             "by_ticker": by_ticker,
+            "filled_by_ticker": filled_by_ticker,
+            "active_tickers": sorted(active_tickers),
             "total_exposure_usd": float(total_exposure),
             "realized_daily_pnl_usd": float(realized_daily_pnl),
+        }
+
+    async def reconcile_open_orders(
+        self,
+        kalshi_client: KalshiClient,
+        *,
+        resting_orders: Optional[List[Dict[str, Any]]] = None,
+        positions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Reconciles pending/ambiguous local orders with live Kalshi resting orders & positions."""
+        if resting_orders is None:
+            resting_orders = await kalshi_client.get_orders(status="resting")
+        if positions is None:
+            positions = await kalshi_client.get_positions()
+
+        resting_by_cid: Dict[str, Dict[str, Any]] = {}
+        resting_by_koid: Dict[str, Dict[str, Any]] = {}
+        for ro in resting_orders:
+            if ro.get("client_order_id"):
+                resting_by_cid[str(ro["client_order_id"])] = ro
+            if ro.get("order_id") or ro.get("id"):
+                resting_by_koid[str(ro.get("order_id") or ro.get("id"))] = ro
+
+        promoted = 0
+        resolved_absent = 0
+        with self.engine.connect() as conn:
+            unresolved = conn.execute(
+                sqlalchemy.select(self.orders_table).where(
+                    self.orders_table.c.status.in_(["pending", "submitted_unknown", "submitted"])
+                )
+            ).mappings().all()
+
+        # Check ambiguous or pending local orders cleanly
+        tickers_to_verify: set[str] = set()
+        for r in unresolved:
+            cid = str(r["client_order_id"])
+            koid = str(r["kalshi_order_id"]) if r["kalshi_order_id"] else None
+            match = resting_by_cid.get(cid) or (resting_by_koid.get(koid) if koid else None)
+            if match is not None:
+                if r["status"] in ("pending", "submitted_unknown"):
+                    matched_koid = match.get("order_id") or match.get("id") or koid
+                    self.update_order_submission(
+                        cid,
+                        kalshi_order_id=str(matched_koid) if matched_koid else None,
+                        status="submitted",
+                    )
+                    promoted += 1
+            elif r["status"] in ("pending", "submitted_unknown") or (
+                r["status"] == "submitted" and str(r["execution_mode"]) == "taker"
+            ):
+                tickers_to_verify.add(str(r["ticker"]))
+
+        ticker_orders_cache: Dict[str, List[Dict[str, Any]]] = {}
+        for ticker in tickers_to_verify:
+            try:
+                ticker_orders_cache[ticker] = await kalshi_client.get_orders(status=None, ticker=ticker)
+            except Exception as exc:
+                logger.warning(f"Failed verifying ambiguous orders for {ticker}: {exc}")
+
+        with self.engine.begin() as conn:
+            for r in unresolved:
+                cid = str(r["client_order_id"])
+                koid = str(r["kalshi_order_id"]) if r["kalshi_order_id"] else None
+                ticker = str(r["ticker"])
+                if cid in resting_by_cid or (koid and koid in resting_by_koid):
+                    continue
+                if ticker not in ticker_orders_cache:
+                    continue
+                exchange_list = ticker_orders_cache[ticker]
+                matched = next(
+                    (
+                        o
+                        for o in exchange_list
+                        if (o.get("client_order_id") and str(o["client_order_id"]) == cid)
+                        or (koid and str(o.get("order_id") or o.get("id") or "") == koid)
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    ex_status = str(matched.get("status") or "").lower()
+                    ex_koid = matched.get("order_id") or matched.get("id") or koid
+                    if ex_status == "resting":
+                        conn.execute(
+                            self.orders_table.update()
+                            .where(self.orders_table.c.client_order_id == cid)
+                            .values(status="submitted", kalshi_order_id=str(ex_koid) if ex_koid else koid)
+                        )
+                        promoted += 1
+                    elif ex_status in ("canceled", "cancelled", "expired") and int(r["filled_count"] or 0) == 0:
+                        conn.execute(
+                            self.orders_table.update()
+                            .where(self.orders_table.c.client_order_id == cid)
+                            .values(status="cancelled", kalshi_order_id=str(ex_koid) if ex_koid else koid)
+                        )
+                        resolved_absent += 1
+                elif r["status"] in ("pending", "submitted_unknown") and int(r["filled_count"] or 0) == 0:
+                    conn.execute(
+                        self.orders_table.update()
+                        .where(self.orders_table.c.client_order_id == cid)
+                        .values(status="rejected", rejection_reason="ambiguous_write_absent_from_exchange")
+                    )
+                    resolved_absent += 1
+
+        # Build unified local + exchange exposure snapshot so restarts respect Kalshi state
+        local_snap = self.get_exposure_snapshot()
+        by_ticker = dict(local_snap["by_ticker"])
+        filled_by_ticker = dict(local_snap["filled_by_ticker"])
+        total_exposure = float(local_snap["total_exposure_usd"])
+        active_tickers: set[str] = set(local_snap["active_tickers"])
+
+        with self.engine.connect() as conn:
+            open_rows = conn.execute(
+                sqlalchemy.select(
+                    self.orders_table.c.client_order_id,
+                    self.orders_table.c.kalshi_order_id,
+                ).where(self.orders_table.c.status.in_(list(self._OPEN_STATUSES)))
+            ).fetchall()
+        tracked_cids = {str(r[0]) for r in open_rows if r[0]}
+        tracked_koids = {str(r[1]) for r in open_rows if r[1]}
+
+        exchange_untracked_notional = 0.0
+        for ro in resting_orders:
+            ticker = str(ro.get("ticker") or "")
+            if not ticker:
+                continue
+            active_tickers.add(ticker)
+            cid = str(ro.get("client_order_id") or "")
+            koid = str(ro.get("order_id") or ro.get("id") or "")
+            if (cid and cid in tracked_cids) or (koid and koid in tracked_koids):
+                continue
+            cnt, cost = self._extract_order_notional(ro)
+            notional = cnt * cost
+            if notional > 0.0:
+                by_ticker[ticker] = by_ticker.get(ticker, 0.0) + notional
+                total_exposure += notional
+                exchange_untracked_notional += notional
+
+        for pos in positions:
+            ticker = str(pos.get("ticker") or "")
+            if not ticker:
+                continue
+            abs_cnt, pos_notional = self._extract_position_notional(pos)
+            if abs_cnt <= 0:
+                continue
+            active_tickers.add(ticker)
+            tracked_filled = filled_by_ticker.get(ticker, 0)
+            if abs_cnt > tracked_filled:
+                ratio = (abs_cnt - tracked_filled) / float(abs_cnt)
+                extra_notional = pos_notional * ratio
+                by_ticker[ticker] = by_ticker.get(ticker, 0.0) + extra_notional
+                total_exposure += extra_notional
+                exchange_untracked_notional += extra_notional
+
+        return {
+            "resting_orders": resting_orders,
+            "positions": positions,
+            "active_tickers": active_tickers,
+            "by_ticker": by_ticker,
+            "total_exposure_usd": float(total_exposure),
+            "realized_daily_pnl_usd": float(local_snap["realized_daily_pnl_usd"]),
+            "promoted_orders": promoted,
+            "resolved_absent_orders": resolved_absent,
+            "exchange_untracked_exposure_usd": float(exchange_untracked_notional),
         }
 
     async def sync_fills(
@@ -554,7 +783,7 @@ class SettlementReconciler:
                         sqlalchemy.and_(
                             self.orders_table.c.ticker == ticker,
                             self.orders_table.c.status.in_(
-                                ["pending", "submitted", "partially_filled", "filled"]
+                                ["pending", "submitted", "submitted_unknown", "partially_filled", "filled"]
                             ),
                         )
                     )

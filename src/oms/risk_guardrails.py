@@ -71,6 +71,72 @@ class RiskGuardrails:
             return bool(fallback)
         return False
 
+    def _check_quote_gates(
+        self,
+        *,
+        effective_cost: float,
+        spread: float,
+        quote_timestamp_ms: int,
+        now_ms: Optional[int] = None,
+    ) -> Optional[RiskDecision]:
+        """Validates quote freshness, price bounds, and bid-ask spread."""
+        current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        quote_age_ms = current_ms - int(quote_timestamp_ms)
+        if quote_age_ms > self.limits.max_quote_age_ms:
+            return RiskDecision(
+                False,
+                f"stale_quote:{quote_age_ms}ms>{self.limits.max_quote_age_ms}ms",
+                0,
+            )
+
+        cost = float(effective_cost)
+        if not math.isfinite(cost) or cost < self.limits.min_price or cost > self.limits.max_price:
+            return RiskDecision(
+                False,
+                f"price_out_of_bounds:{cost:.4f}_not_in_[{self.limits.min_price},{self.limits.max_price}]",
+                0,
+            )
+
+        spr = float(spread)
+        if not math.isfinite(spr) or spr < 0.0 or spr > self.limits.max_spread + 1e-9:
+            return RiskDecision(
+                False,
+                f"spread_too_wide:{spr:.4f}>{self.limits.max_spread:.4f}",
+                0,
+            )
+        return None
+
+    def check_quote_quality(
+        self,
+        candidate: Any = None,
+        *,
+        effective_cost: Optional[float] = None,
+        spread: Optional[float] = None,
+        quote_timestamp_ms: Optional[int] = None,
+        now_ms: Optional[int] = None,
+    ) -> RiskDecision:
+        """Pre-allocation quote gate checking freshness, price bounds, and spread."""
+        cost = (
+            float(effective_cost)
+            if effective_cost is not None
+            else float(getattr(candidate, "effective_cost"))
+        )
+        spr = float(spread) if spread is not None else float(getattr(candidate, "spread"))
+        ts_ms = (
+            int(quote_timestamp_ms)
+            if quote_timestamp_ms is not None
+            else int(getattr(candidate, "quote_timestamp_ms"))
+        )
+        rejected = self._check_quote_gates(
+            effective_cost=cost,
+            spread=spr,
+            quote_timestamp_ms=ts_ms,
+            now_ms=now_ms,
+        )
+        if rejected is not None:
+            return rejected
+        return RiskDecision(True, "quote_ok", 1)
+
     def evaluate_order(
         self,
         *,
@@ -81,6 +147,7 @@ class RiskGuardrails:
         now_ms: Optional[int] = None,
         current_market_exposure_usd: float = 0.0,
         current_total_exposure_usd: float = 0.0,
+        available_cash_usd: Optional[float] = None,
         realized_daily_pnl_usd: float = 0.0,
         unrealized_daily_pnl_usd: float = 0.0,
         drift_report: Optional[Dict[str, Any]] = None,
@@ -95,30 +162,16 @@ class RiskGuardrails:
         if self._is_drift_fallback_active(drift_report=drift_report):
             return RiskDecision(False, "drift_circuit_breaker_fallback_active", 0)
 
-        current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
-        quote_age_ms = current_ms - int(quote_timestamp_ms)
-        if quote_age_ms > self.limits.max_quote_age_ms:
-            return RiskDecision(
-                False,
-                f"stale_quote:{quote_age_ms}ms>{self.limits.max_quote_age_ms}ms",
-                0,
-            )
+        quote_rej = self._check_quote_gates(
+            effective_cost=effective_cost,
+            spread=spread,
+            quote_timestamp_ms=quote_timestamp_ms,
+            now_ms=now_ms,
+        )
+        if quote_rej is not None:
+            return quote_rej
 
         cost = float(effective_cost)
-        if cost < self.limits.min_price or cost > self.limits.max_price:
-            return RiskDecision(
-                False,
-                f"price_out_of_bounds:{cost:.4f}_not_in_[{self.limits.min_price},{self.limits.max_price}]",
-                0,
-            )
-
-        spr = float(spread)
-        if spr < 0.0 or spr > self.limits.max_spread + 1e-9:
-            return RiskDecision(
-                False,
-                f"spread_too_wide:{spr:.4f}>{self.limits.max_spread:.4f}",
-                0,
-            )
 
         daily_pnl = float(realized_daily_pnl_usd) + float(unrealized_daily_pnl_usd)
         if daily_pnl <= -float(self.limits.max_daily_loss_usd):
@@ -137,6 +190,16 @@ class RiskGuardrails:
                 f"exposure_cap_exhausted:allowed={allowed_notional:.2f}<cost={cost:.4f}",
                 0,
             )
+
+        if available_cash_usd is not None:
+            rem_cash = max(0.0, float(available_cash_usd))
+            if rem_cash < cost - 1e-9:
+                return RiskDecision(
+                    False,
+                    f"insufficient_available_cash:cash={rem_cash:.2f}<cost={cost:.4f}",
+                    0,
+                )
+            allowed_notional = min(allowed_notional, rem_cash)
 
         max_contracts = int(math.floor((allowed_notional + 1e-12) / max(cost, 1e-6)))
         adjusted = min(int(requested_count), max_contracts)
