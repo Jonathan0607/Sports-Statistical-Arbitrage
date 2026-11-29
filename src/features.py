@@ -35,7 +35,10 @@ class ContextualFeatureEngine:
         try:
             with self.engine.connect() as conn:
                 df = pd.read_sql(query, conn)
-            self.player_teams = dict(zip(df['master_player_id'], df['team_id']))
+            self.player_teams = {
+                str(pid): (int(tid) if pd.notna(tid) else None)
+                for pid, tid in zip(df['master_player_id'], df['team_id'])
+            }
             self.player_positions = dict(zip(df['master_player_id'], df['position']))
         except Exception as e:
             logger.error(f"Error loading player info: {e}")
@@ -58,6 +61,18 @@ class ContextualFeatureEngine:
         """
         if not team_id:
             return []
+        cache_key = (
+            id(getattr(self, "engine", None)),
+            int(team_id),
+            str(target_date) if target_date is not None else "__NONE__",
+        )
+        raw_cache = getattr(self, "_co_stars_raw_cache", None)
+        if isinstance(raw_cache, dict) and cache_key in raw_cache:
+            return [
+                {"player_id": pid, "avg_usg": usg}
+                for pid, usg in raw_cache[cache_key]
+                if pid != str(exclude_player_id)
+            ]
         date_clause = "AND gm.start_time < :target_date" if target_date is not None else ""
         query = f"""
             WITH candidate_players AS (
@@ -82,11 +97,11 @@ class ContextualFeatureEngine:
             exploded AS (
                 SELECT player_id, home_team_id AS cand_team, start_time, rn
                 FROM recent_games
-                WHERE rn <= 5
+                WHERE rn <= 9
                 UNION ALL
                 SELECT player_id, away_team_id AS cand_team, start_time, rn
                 FROM recent_games
-                WHERE rn <= 5
+                WHERE rn <= 9
             ),
             team_ranked AS (
                 SELECT player_id, cand_team,
@@ -109,7 +124,7 @@ class ContextualFeatureEngine:
             WHERE 1=1
               {date_clause}
             GROUP BY g.player_id
-            HAVING AVG(g.minutes_played) > 25.0 AND AVG(g.usage_rate) > 0.25;
+            HAVING AVG(g.minutes_played) > 25.0 AND AVG(g.usage_rate) > 0.25 AND COUNT(*) >= 5;
         """
         params = {"team_id": int(team_id)}
         if target_date is not None:
@@ -117,26 +132,27 @@ class ContextualFeatureEngine:
         try:
             with self.engine.connect() as conn:
                 res = conn.execute(sqlalchemy.text(query), params).fetchall()
+            raw_rows = [(str(row[0]), float(row[2])) for row in res]
+            if not isinstance(raw_cache, dict):
+                raw_cache = {}
+                self._co_stars_raw_cache = raw_cache
+            raw_cache[cache_key] = raw_rows
             costars = [
-                {"player_id": str(row[0]), "avg_usg": float(row[2])}
-                for row in res
-                if str(row[0]) != str(exclude_player_id)
+                {"player_id": pid, "avg_usg": usg}
+                for pid, usg in raw_rows
+                if pid != str(exclude_player_id)
             ]
             return costars
         except Exception as e:
             logger.error(f"Error getting co-stars: {e}")
             return []
 
-    def get_sidelined_teammates_for_game(self, team_id: int, game_id: int, co_stars: list) -> float:
-        """
-        Calculates the total vacated usage of co-stars who were sidelined in a historical game.
-        """
-        if not co_stars:
-            return 0.0
-            
+    @staticmethod
+    def _normalize_co_star_map(co_stars) -> dict:
         co_star_map = {}
         if isinstance(co_stars, dict):
-            co_star_map = co_stars
+            for k, v in co_stars.items():
+                co_star_map[str(k)] = float(v)
         elif isinstance(co_stars, list):
             for c in co_stars:
                 if isinstance(c, dict):
@@ -145,6 +161,16 @@ class ContextualFeatureEngine:
                     co_star_map[str(c[0])] = float(c[1])
                 elif isinstance(c, str):
                     co_star_map[c] = 0.25
+        return co_star_map
+
+    def get_sidelined_teammates_for_game(self, team_id: int, game_id: int, co_stars: list) -> float:
+        """
+        Calculates the total vacated usage of co-stars who were sidelined in a historical game.
+        """
+        if not co_stars:
+            return 0.0
+
+        co_star_map = self._normalize_co_star_map(co_stars)
 
         co_star_ids = list(co_star_map.keys())
         if not co_star_ids:
@@ -275,11 +301,22 @@ class ContextualFeatureEngine:
                 df['team_id'] = inferred_teams
                 team_id = int(inferred_teams[-1])
             else:
-                if not team_id:
-                    team_id = int(df.iloc[0]['home_team_id']) if (not df.empty and 'home_team_id' in df.columns) else 0
+                if team_id is None or pd.isna(team_id) or not team_id:
+                    h_val = df.iloc[0]['home_team_id'] if (not df.empty and 'home_team_id' in df.columns) else 0
+                    team_id = int(h_val) if pd.notna(h_val) else 0
+                else:
+                    team_id = int(team_id)
                 df['team_id'] = team_id
         else:
-            fallback_tid = int(team_id) if team_id else (int(df['home_team_id'].iloc[0]) if (not df.empty and 'home_team_id' in df.columns) else 0)
+            fallback_tid = (
+                int(team_id)
+                if (team_id is not None and not pd.isna(team_id) and team_id)
+                else (
+                    int(df['home_team_id'].iloc[0])
+                    if (not df.empty and 'home_team_id' in df.columns and pd.notna(df['home_team_id'].iloc[0]))
+                    else 0
+                )
+            )
             df['team_id'] = pd.to_numeric(df['team_id'], errors='coerce').fillna(fallback_tid).astype(int)
             if not df.empty:
                 team_id = int(df['team_id'].iloc[-1])
@@ -388,30 +425,56 @@ class ContextualFeatureEngine:
         df['opp_pos_pts_allowed'] = opp_pos_pts_allowed_list
         df['pace_differential'] = pace_differential_list
 
-        # 3. Vacated usage feature (Bulk query; point-in-time bounded by target_date when set)
+        # 3. Vacated usage feature (Bulk query; causally scoped per season + historical team)
         effective_target_date = target_date
         if effective_target_date is None and not df.empty and 'start_time' in df.columns:
             effective_target_date = df['start_time'].max().isoformat()
-        try:
-            co_stars = self.get_co_stars(team_id, exclude_player_id=player_id, target_date=effective_target_date)
-        except TypeError:
-            # Backward compatibility for unit tests mocking get_co_stars with 2 positional args
-            co_stars = self.get_co_stars(team_id, exclude_player_id=player_id)
-        vacated_usage_list = []
 
-        co_star_map = {}
-        if isinstance(co_stars, dict):
-            co_star_map = co_stars
-        elif isinstance(co_stars, list):
-            for c in co_stars:
-                if isinstance(c, dict):
-                    co_star_map[str(c["player_id"])] = float(c.get("avg_usg", 0.25))
-                elif isinstance(c, (list, tuple)) and len(c) >= 2:
-                    co_star_map[str(c[0])] = float(c[1])
-                elif isinstance(c, str):
-                    co_star_map[c] = 0.25
+        safe_team_id = int(team_id) if (team_id is not None and not pd.isna(team_id) and team_id) else 0
+        has_season_col = 'season' in df.columns
+        unique_tids = sorted({int(t) for t in df['team_id'].dropna().unique().tolist()}) if 'team_id' in df.columns else [safe_team_id]
+        if not unique_tids:
+            unique_tids = [safe_team_id]
 
-        co_star_ids = list(co_star_map.keys())
+        # Resolve candidate co-stars per historical (season, team_id) when multiple seasons/teams exist
+        # while keeping single get_co_stars() call behavior for single-team unit test mocks.
+        co_star_by_group = {}
+        all_co_star_ids = set()
+        if len(unique_tids) == 1 and (not has_season_col or df['season'].nunique() <= 1):
+            try:
+                co_stars = self.get_co_stars(unique_tids[0], exclude_player_id=player_id, target_date=effective_target_date)
+            except TypeError:
+                co_stars = self.get_co_stars(unique_tids[0], exclude_player_id=player_id)
+            cmap = self._normalize_co_star_map(co_stars)
+            co_star_by_group[("__default__", unique_tids[0])] = cmap
+            all_co_star_ids.update(cmap.keys())
+            use_group_key = False
+        else:
+            use_group_key = True
+            seen_scopes = set()
+            for _, r in df.iterrows():
+                s_key = str(r['season']) if has_season_col else "__all__"
+                r_tid = int(r['team_id']) if ('team_id' in df.columns and pd.notna(r['team_id'])) else safe_team_id
+                scope = (s_key, r_tid)
+                if scope in seen_scopes:
+                    continue
+                seen_scopes.add(scope)
+                if has_season_col:
+                    s_max_dt = df.loc[df['season'].astype(str) == s_key, 'start_time'].max()
+                    scope_cutoff = s_max_dt.isoformat() if pd.notna(s_max_dt) else effective_target_date
+                    if effective_target_date is not None and scope_cutoff is not None:
+                        scope_cutoff = min(str(effective_target_date), str(scope_cutoff))
+                else:
+                    scope_cutoff = effective_target_date
+                try:
+                    cs = self.get_co_stars(r_tid, exclude_player_id=player_id, target_date=scope_cutoff)
+                except TypeError:
+                    cs = self.get_co_stars(r_tid, exclude_player_id=player_id)
+                cmap = self._normalize_co_star_map(cs)
+                co_star_by_group[scope] = cmap
+                all_co_star_ids.update(cmap.keys())
+
+        co_star_ids = sorted(all_co_star_ids)
         vacated_by_game = {}
         if co_star_ids and game_ids:
             query_sidelined = """
@@ -433,19 +496,76 @@ class ContextualFeatureEngine:
                         played[g_id] = {}
                     played[g_id][p_id] = mins
 
+                # Map each game to its chronological (season, team_id) roster window so mid-season
+                # trade arrivals/departures and rare opponents never trigger fake pre-trade or post-trade DNPs.
+                game_groups = {}
+                group_game_records = {}
+                has_start_time = 'start_time' in df.columns
+                for row_idx, (_, r) in enumerate(df.iterrows()):
+                    g_id = int(r['game_id'])
+                    s_key = str(r['season']) if has_season_col else "__all__"
+                    r_tid = int(r['team_id']) if ('team_id' in df.columns and pd.notna(r['team_id'])) else safe_team_id
+                    grp = (s_key, r_tid)
+                    game_groups[g_id] = grp
+                    ts_val = pd.to_datetime(r['start_time'], utc=True) if has_start_time else pd.NaT
+                    sort_key = (0, int(ts_val.value), g_id) if pd.notna(ts_val) else (1, int(row_idx), g_id)
+                    group_game_records.setdefault(grp, []).append((sort_key, g_id))
+
+                group_game_lists = {}
+                active_pool_by_group = {}
+                tenure_by_group = {}
+                game_pos_in_group = {}
+                for grp, recs in group_game_records.items():
+                    recs.sort(key=lambda x: x[0])
+                    gids_grp = [x[1] for x in recs]
+                    group_game_lists[grp] = gids_grp
+                    counts = {}
+                    first_pos = {}
+                    last_pos = {}
+                    for pos_idx, g_id in enumerate(gids_grp):
+                        game_pos_in_group[g_id] = pos_idx
+                        for p_id, m in played.get(g_id, {}).items():
+                            if m > 0.0:
+                                counts[p_id] = counts.get(p_id, 0) + 1
+                                if p_id not in first_pos:
+                                    first_pos[p_id] = pos_idx
+                                last_pos[p_id] = pos_idx
+                    min_shared = max(3, int(0.15 * len(gids_grp))) if len(gids_grp) >= 12 else 1
+                    active_pool_by_group[grp] = {p_id for p_id, cnt in counts.items() if cnt >= min_shared}
+                    tenure_by_group[grp] = (first_pos, last_pos)
+
                 for g_id in game_ids:
                     game_played = played.get(g_id, {})
+                    grp = game_groups.get(g_id, ("__all__", safe_team_id))
+                    cmap = (
+                        co_star_by_group.get(grp, {})
+                        if use_group_key
+                        else co_star_by_group.get(("__default__", unique_tids[0]), {})
+                    )
+                    grp_pool = active_pool_by_group.get(grp, set())
+                    first_pos, last_pos = tenure_by_group.get(grp, ({}, {}))
+                    pos_idx = game_pos_in_group.get(g_id, 0)
+                    n_grp_games = len(group_game_lists.get(grp, []))
                     vacated_usg = 0.0
-                    for costar_id, costar_usg in co_star_map.items():
+                    for costar_id, costar_usg in cmap.items():
+                        if n_grp_games >= 12 and costar_id not in grp_pool:
+                            continue
+                        if n_grp_games >= 12 and costar_id in first_pos:
+                            f_pos = first_pos[costar_id]
+                            l_pos = last_pos[costar_id]
+                            # Do not count mid-season arrivals prior to debut (after game 5) or departures (>10 games after last app)
+                            if (f_pos > 5 and pos_idx < f_pos) or (pos_idx > l_pos + 10):
+                                continue
                         mins = game_played.get(costar_id, 0.0)
                         # Strict DNP (0.0 minutes / absent from game) avoids leaking
                         # intra-game early exits/ejections; proxies pre-game ruled-out status.
                         if mins == 0.0:
                             vacated_usg += costar_usg
-                    vacated_by_game[g_id] = float(vacated_usg)
+                    vacated_by_game[g_id] = float(min(2.0, max(0.0, vacated_usg)))
             except Exception as e:
                 logger.error(f"Failed to query teammate vacated usage: {e}")
 
+        vacated_usage_list = []
         has_vacated = 'vacated_usage' in df.columns
         for _, row in df.iterrows():
             g_id = int(row['game_id'])

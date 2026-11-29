@@ -42,7 +42,7 @@ services:
     volumes:
       - ./logs:/app/logs
     environment:
-      - MODEL_DIR=${MODEL_DIR:-models/wf_fold2}
+      - MODEL_DIR=${MODEL_DIR:-}
       - POSTGRES_URI=postgresql+psycopg2://postgres:${POSTGRES_PASSWORD:-password}@postgres:5432/sports_db
       - DATABASE_URL=postgresql+psycopg2://postgres:${POSTGRES_PASSWORD:-password}@postgres:5432/sports_db
       - REDIS_HOST=redis

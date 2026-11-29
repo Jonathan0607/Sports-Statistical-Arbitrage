@@ -585,16 +585,21 @@ class KalshiNBADiscovery:
             return dict(self._teammate_usage_loader(team_id, exclude_player_id, cutoff_iso) or {})
         if self.engine is None or not team_id:
             return {}
+        # Align live co-star selection with offline ContextualFeatureEngine.get_co_stars()
+        # (avg minutes > 25.0, avg usage > 0.25, >= 5 games) so injured deep-bench players do not
+        # inflate live vacated_usage beyond training semantics.
         query = """
-            SELECT g.player_id, COALESCE(AVG(NULLIF(g.usage_rate, 0)), 0.20) AS avg_usg
+            SELECT g.player_id, COALESCE(AVG(NULLIF(g.usage_rate, 0)), 0.25) AS avg_usg
             FROM player_game_logs g
             JOIN games gm ON g.game_id = gm.game_id
             JOIN players p ON g.player_id = p.master_player_id
             WHERE p.current_team_id = :team_id
               AND g.player_id != :exclude_pid
               AND gm.start_time < :cutoff_time
-              AND COALESCE(g.minutes_played, 0) >= 12.0
-            GROUP BY g.player_id;
+            GROUP BY g.player_id
+            HAVING AVG(COALESCE(g.minutes_played, 0)) > 25.0
+               AND AVG(NULLIF(g.usage_rate, 0)) > 0.25
+               AND COUNT(*) >= 5;
         """
         try:
             with self.engine.connect() as conn:
@@ -652,10 +657,18 @@ class KalshiNBADiscovery:
             else:
                 if usage_by_pid is None:
                     usage_by_pid = self._fetch_teammate_usage_map(team_id, player_id, cutoff_iso)
+                using_db_costars = (
+                    self._teammate_usage_loader is None
+                    and self.engine is not None
+                    and bool(team_id)
+                )
                 if tm_pid and tm_pid in usage_by_pid:
                     usg = float(usage_by_pid[tm_pid])
                 elif cname in usage_by_pid:
                     usg = float(usage_by_pid[cname])
+                elif using_db_costars:
+                    # DB co-star query excludes benchwarmers (<25 mpg / <0.25 usg); do not add synthetic 0.20.
+                    usg = 0.0
                 elif tm_info and tm_info.get("avg_usg") is not None:
                     usg = float(tm_info["avg_usg"])
                 elif tm_info and tm_info.get("usage_rate") is not None:

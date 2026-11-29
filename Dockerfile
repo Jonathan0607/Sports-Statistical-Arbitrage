@@ -49,7 +49,6 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     PATH="/opt/venv/bin:$PATH" \
-    MODEL_DIR=models/wf_fold2 \
     GIT_SHA=${GIT_SHA}
 
 WORKDIR /app

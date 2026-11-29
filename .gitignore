@@ -18,6 +18,7 @@ CMakeFiles/
 # Dynamic Caches, Runtime Scorecards & Logs
 logs/*
 !logs/.gitkeep
+*.pid
 scrapers/sharp_cache.json
 docs/sandbox_performance.md
 benchmarks/sandbox_performance.json

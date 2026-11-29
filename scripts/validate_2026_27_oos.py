@@ -170,6 +170,7 @@ def evaluate_covariate_psi(
     feature_reports: Dict[str, Dict[str, Any]] = {}
     critical_features: List[str] = []
     warn_features: List[str] = []
+    advisory_set = set(thresh.advisory_only_covariate_features or ())
 
     for feat_name in DEFAULT_MONITORED_FEATURES:
         ref_info = ref_feats.get(feat_name, {})
@@ -183,10 +184,14 @@ def evaluate_covariate_psi(
         if skipped or rep is None:
             continue
         feature_reports[feat_name] = rep
-        if rep["psi"] >= thresh.critical_psi or (
+        is_crit = rep["psi"] >= thresh.critical_psi or (
             rep["ks_pvalue"] <= thresh.critical_ks_pvalue and rep["ks_stat"] >= thresh.ks_critical_min_stat
-        ):
-            critical_features.append(feat_name)
+        )
+        if is_crit:
+            if feat_name in advisory_set:
+                warn_features.append(feat_name)
+            else:
+                critical_features.append(feat_name)
         elif rep["psi"] >= thresh.warn_psi:
             warn_features.append(feat_name)
 

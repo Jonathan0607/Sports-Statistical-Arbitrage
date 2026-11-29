@@ -7,12 +7,8 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/kingebenezer/Desktop/Coding/Projects/Statistical Arbitrage/venv/bin/python</string>
-        <string>/Users/kingebenezer/Desktop/Coding/Projects/Statistical Arbitrage/scripts/sync_daily_nba.py</string>
-        <string>--seasons</string>
-        <string>2026-27</string>
-        <string>--max-workers</string>
-        <string>1</string>
+        <string>/bin/bash</string>
+        <string>/Users/kingebenezer/Desktop/Coding/Projects/Statistical Arbitrage/scripts/run_daily_sync_launchd.sh</string>
     </array>
 
     <key>WorkingDirectory</key>

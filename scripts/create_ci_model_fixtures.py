@@ -11,7 +11,7 @@ import argparse
 import hashlib
 import json
 import os
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import lightgbm as lgb
 import numpy as np
@@ -72,17 +72,34 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _resolve_champion_meta(registry_dir: str) -> Dict[str, object]:
+    champ_path = os.path.join(registry_dir, "champion.json")
+    if os.path.exists(champ_path):
+        try:
+            with open(champ_path, "r") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
 def seed_ci_models(
-    model_dir: str = "models/wf_fold2",
+    model_dir: Optional[str] = None,
     force: bool = False,
     seed_ci_registry: bool = False,
     registry_dir: str = "models/registry",
-) -> None:
-    os.makedirs(model_dir, exist_ok=True)
-    sentinel = os.path.join(model_dir, "global_xpts_xgb.json")
+) -> str:
+    champ_meta = _resolve_champion_meta(registry_dir)
+    resolved_model_dir = model_dir or str(champ_meta.get("model_dir") or "models/wf_fold2")
+    train_seasons = list(champ_meta.get("train_seasons") or ["2023-24", "2024-25"])
+
+    os.makedirs(resolved_model_dir, exist_ok=True)
+    sentinel = os.path.join(resolved_model_dir, "global_xpts_xgb.json")
     seeded = False
     if os.path.exists(sentinel) and not force:
-        print(f"Model artifacts already exist in {model_dir}; skipping synthetic CI seed.")
+        print(f"Model artifacts already exist in {resolved_model_dir}; skipping synthetic CI seed.")
     else:
         rng = np.random.default_rng(42)
         n = 60
@@ -121,8 +138,8 @@ def seed_ci_models(
                 dmat_xgb,
                 num_boost_round=4,
             )
-            xgb_booster.save_model(os.path.join(model_dir, f"global_x{target_key}_xgb.json"))
-            xgb_booster.save_model(os.path.join(model_dir, f"global_x{target_key}.json"))
+            xgb_booster.save_model(os.path.join(resolved_model_dir, f"global_x{target_key}_xgb.json"))
+            xgb_booster.save_model(os.path.join(resolved_model_dir, f"global_x{target_key}.json"))
 
             dtrain = lgb.Dataset(X, label=y, categorical_feature=list(CATEGORICAL_ID_COLUMNS))
             lgb_model = lgb.train(
@@ -135,7 +152,7 @@ def seed_ci_models(
                 dtrain,
                 num_boost_round=4,
             )
-            lgb_model.save_model(os.path.join(model_dir, f"global_x{target_key}_lgb.txt"))
+            lgb_model.save_model(os.path.join(resolved_model_dir, f"global_x{target_key}_lgb.txt"))
 
             meta = {
                 "target": target_key,
@@ -143,7 +160,7 @@ def seed_ci_models(
                 "target_type": "residual",
                 "feature_schema_version": FEATURE_SCHEMA_VERSION,
                 "feature_columns": FEATURE_COLUMNS,
-                "train_seasons": ["2023-24", "2024-25"],
+                "train_seasons": train_seasons,
                 "intercept": 0.0,
                 "weights": [0.5, 0.5],
                 "features": ["xgb_residual", "lgb_residual"],
@@ -151,10 +168,10 @@ def seed_ci_models(
                 "n_splits": 5,
                 "training_samples": n,
             }
-            with open(os.path.join(model_dir, f"global_x{target_key}_meta.json"), "w") as f:
+            with open(os.path.join(resolved_model_dir, f"global_x{target_key}_meta.json"), "w") as f:
                 json.dump(meta, f, indent=2)
         seeded = True
-        print(f"Seeded synthetic 28-feature CI model fixtures under {model_dir}.")
+        print(f"Seeded synthetic 28-feature CI model fixtures under {resolved_model_dir}.")
 
     if seed_ci_registry and seeded:
         os.makedirs(os.path.join(registry_dir, "releases"), exist_ok=True)
@@ -166,25 +183,53 @@ def seed_ci_models(
                 f"global_x{target_key}_meta.json",
                 f"global_x{target_key}.json",
             ):
-                fpath = os.path.join(model_dir, fname)
+                fpath = os.path.join(resolved_model_dir, fname)
                 if os.path.isfile(fpath):
                     checksums[fname] = _sha256(fpath)
+
+        active_version_id = None
         champ_path = os.path.join(registry_dir, "champion.json")
         if os.path.exists(champ_path):
             with open(champ_path, "r") as f:
                 champ = json.load(f)
-            champ["model_dir"] = model_dir
+            active_version_id = champ.get("version_id")
+            champ["model_dir"] = resolved_model_dir
             champ["artifact_checksums"] = checksums
             champ["notes"] = "CI synthetic model fixtures aligned with champion schema"
             with open(champ_path, "w") as f:
                 json.dump(champ, f, indent=2)
                 f.write("\n")
-            print(f"Synced CI fixture SHA-256 checksums into {champ_path}.")
+
+        reg_path = os.path.join(registry_dir, "registry.json")
+        if os.path.exists(reg_path):
+            with open(reg_path, "r") as f:
+                reg = json.load(f)
+            aid = active_version_id or reg.get("active_champion_id")
+            if aid and aid in reg.get("versions", {}):
+                reg["versions"][aid]["model_dir"] = resolved_model_dir
+                reg["versions"][aid]["artifact_checksums"] = checksums
+                with open(reg_path, "w") as f:
+                    json.dump(reg, f, indent=2)
+                    f.write("\n")
+
+        if active_version_id:
+            rel_path = os.path.join(registry_dir, "releases", f"{active_version_id}.json")
+            if os.path.exists(rel_path):
+                with open(rel_path, "r") as f:
+                    rel = json.load(f)
+                rel["model_dir"] = resolved_model_dir
+                rel["artifact_checksums"] = checksums
+                with open(rel_path, "w") as f:
+                    json.dump(rel, f, indent=2)
+                    f.write("\n")
+
+        print(f"Synced CI fixture SHA-256 checksums into {champ_path} ({resolved_model_dir}).")
+    return resolved_model_dir
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Seed lightweight 28-feature model fixtures for CI")
-    parser.add_argument("--model-dir", default="models/wf_fold2")
+    parser.add_argument("--model-dir", default=None)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--seed-ci-registry", action="store_true")
     parser.add_argument("--registry-dir", default="models/registry")

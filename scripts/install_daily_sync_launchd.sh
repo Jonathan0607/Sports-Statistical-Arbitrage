@@ -20,12 +20,8 @@ with open(src_path, "rb") as f:
 data["Label"] = "com.statarb.daily_nba_sync"
 data["WorkingDirectory"] = repo_root
 data["ProgramArguments"] = [
-    str(pathlib.Path(repo_root) / "venv/bin/python"),
-    str(pathlib.Path(repo_root) / "scripts/sync_daily_nba.py"),
-    "--seasons",
-    "2026-27",
-    "--max-workers",
-    "1",
+    "/bin/bash",
+    str(pathlib.Path(repo_root) / "scripts/run_daily_sync_launchd.sh"),
 ]
 log_file = str(pathlib.Path(repo_root) / "logs/daily_sync.log")
 data["StandardOutPath"] = log_file

@@ -106,6 +106,7 @@ class DriftThresholds:
     ks_critical_min_stat: float = 0.20
     warn_only_on_zero_settled: bool = True
     min_critical_covariate_features: int = 2
+    advisory_only_covariate_features: Tuple[str, ...] = ("roll_touches", "vacated_usage")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -969,18 +970,34 @@ class DriftMonitor:
                     )
 
         severe_cov_reasons: List[str] = []
+        advisory_set = set(th.advisory_only_covariate_features or ())
         for feat_name, stats_dict in cov_details.items():
             psi_val = stats_dict["psi"]
             ks_pval = stats_dict["ks_pvalue"]
             ks_stat = stats_dict["ks_stat"]
+            is_advisory = feat_name in advisory_set
             if psi_val >= th.critical_psi:
-                severe_cov_reasons.append(
+                msg = (
                     f"Covariate '{feat_name}' PSI={psi_val:.4f} >= critical_psi={th.critical_psi:.4f}"
                 )
+                if is_advisory:
+                    _escalate(
+                        DriftAction.WARN_RETRAIN,
+                        f"{msg} (advisory tracking-source feature; excluded from circuit-break)",
+                    )
+                else:
+                    severe_cov_reasons.append(msg)
             elif ks_pval <= th.critical_ks_pvalue and (psi_val >= th.warn_psi or ks_stat >= th.ks_critical_min_stat):
-                severe_cov_reasons.append(
+                msg = (
                     f"Covariate '{feat_name}' KS p={ks_pval:.2e} <= critical={th.critical_ks_pvalue:.1e} (ks={ks_stat:.3f}, psi={psi_val:.3f})"
                 )
+                if is_advisory:
+                    _escalate(
+                        DriftAction.WARN_RETRAIN,
+                        f"{msg} (advisory tracking-source feature; excluded from circuit-break)",
+                    )
+                else:
+                    severe_cov_reasons.append(msg)
             elif psi_val >= th.warn_psi or ks_pval <= th.warn_ks_pvalue:
                 _escalate(
                     DriftAction.WARN_RETRAIN,

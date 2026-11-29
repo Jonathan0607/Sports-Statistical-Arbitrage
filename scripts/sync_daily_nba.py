@@ -13,7 +13,9 @@ from typing import List, Optional
 import sqlalchemy
 from dotenv import load_dotenv
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(REPO_ROOT)
+load_dotenv(os.path.join(REPO_ROOT, ".env"))
 
 from src.feature_contract import infer_season_from_timestamp
 
