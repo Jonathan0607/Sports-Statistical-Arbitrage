@@ -255,6 +255,25 @@ class SettlementReconciler:
             ).mappings().first()
         return dict(row) if row else None
 
+    def mark_order_cancelled_by_kalshi_id(
+        self, kalshi_order_id: str, reason: str = "graceful_shutdown"
+    ) -> int:
+        """Marks matching unresolved local orders cancelled by exchange order_id."""
+        if not kalshi_order_id:
+            return 0
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                self.orders_table.update()
+                .where(
+                    sqlalchemy.and_(
+                        self.orders_table.c.kalshi_order_id == str(kalshi_order_id),
+                        self.orders_table.c.status.in_(["pending", "submitted", "submitted_unknown", "partially_filled"]),
+                    )
+                )
+                .values(status="cancelled", rejection_reason=str(reason))
+            )
+        return int(res.rowcount or 0)
+
     _OPEN_STATUSES: tuple[str, ...] = (
         "pending",
         "submitted",

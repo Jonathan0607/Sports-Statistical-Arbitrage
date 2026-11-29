@@ -268,6 +268,7 @@ class UnifiedRestPoller:
 
         # ── Database connectivity & Entity Resolution ─────────
         self.db_uri = os.getenv("POSTGRES_URI", "postgresql://postgres:password@localhost:5432/sports_db")
+        self._pg_engine = None
         self.resolver = EntityResolver()
 
         # ── Slip Builder & SGP Evaluator ─────────────────────
@@ -439,6 +440,19 @@ class UnifiedRestPoller:
     # DATABASE & MODEL PIPELINE (Preserved from Sprint 10)
     # ══════════════════════════════════════════════════════════
 
+    def _get_pg_engine(self):
+        """Lazily creates a pooled SQLAlchemy Postgres engine instead of per-call raw connections."""
+        if getattr(self, "_pg_engine", None) is None:
+            import sqlalchemy
+
+            uri = self.db_uri
+            if uri.startswith("postgres://"):
+                uri = uri.replace("postgres://", "postgresql+psycopg2://", 1)
+            self._pg_engine = sqlalchemy.create_engine(
+                uri, pool_size=2, max_overflow=3, pool_pre_ping=True
+            )
+        return self._pg_engine
+
     def get_player_position(self, player_id: str) -> str:
         """Looks up the position of the canonical master_player_id from the database with O(1) caching."""
         if not player_id:
@@ -446,11 +460,14 @@ class UnifiedRestPoller:
         if hasattr(self, 'player_positions') and player_id in self.player_positions:
             return self.player_positions[player_id]
         try:
-            conn = psycopg2.connect(self.db_uri)
-            cursor = conn.cursor()
-            cursor.execute("SELECT position FROM players WHERE master_player_id = %s", (player_id,))
-            row = cursor.fetchone()
-            conn.close()
+            import sqlalchemy
+
+            eng = self._get_pg_engine()
+            with eng.connect() as conn:
+                row = conn.execute(
+                    sqlalchemy.text("SELECT position FROM players WHERE master_player_id = :pid"),
+                    {"pid": str(player_id)},
+                ).fetchone()
             if row and row[0]:
                 pos = row[0].upper().strip()
                 if hasattr(self, 'player_positions'):

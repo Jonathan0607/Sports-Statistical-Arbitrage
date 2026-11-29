@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.statarb.daily_nba_sync</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/kingebenezer/Desktop/Coding/Projects/Statistical Arbitrage/venv/bin/python</string>
+        <string>/Users/kingebenezer/Desktop/Coding/Projects/Statistical Arbitrage/scripts/sync_daily_nba.py</string>
+        <string>--seasons</string>
+        <string>2026-27</string>
+        <string>--max-workers</string>
+        <string>1</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/kingebenezer/Desktop/Coding/Projects/Statistical Arbitrage</string>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>7</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Users/kingebenezer/Desktop/Coding/Projects/Statistical Arbitrage/logs/daily_sync.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/kingebenezer/Desktop/Coding/Projects/Statistical Arbitrage/logs/daily_sync.log</string>
+
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>

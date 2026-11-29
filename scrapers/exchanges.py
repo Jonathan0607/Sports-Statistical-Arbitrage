@@ -173,53 +173,68 @@ class KalshiClobClient:
                 "status": "open",
                 "series_ticker": ticker
             }
-            try:
-                resp = await session.get(url, params=params, headers=self.headers, timeout=10.0)
-                if resp.status_code != 200:
-                    logger_kalshi.warning(f"Kalshi API returned {resp.status_code} for series {ticker}")
-                    await asyncio.sleep(0.5)
-                    continue
+            max_retries = 2
+            for attempt in range(max_retries + 1):
+                try:
+                    resp = await session.get(url, params=params, headers=self.headers, timeout=10.0)
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        logger_kalshi.warning(
+                            f"Kalshi API returned {resp.status_code} for {ticker} (attempt {attempt + 1}/{max_retries + 1})"
+                        )
+                        if attempt < max_retries:
+                            retry_after = resp.headers.get("Retry-After") if hasattr(resp, "headers") else None
+                            delay = min(5.0, float(retry_after)) if retry_after else (0.5 * (2 ** attempt))
+                            await asyncio.sleep(delay)
+                            continue
+                        break
+                    if resp.status_code != 200:
+                        logger_kalshi.warning(f"Kalshi API returned {resp.status_code} for series {ticker}")
+                        break
 
-                data = resp.json()
-                markets = data.get("markets", [])
-                for m in markets:
-                    title = m.get("title", "")
-                    player, stat, line = self.parse_nba_contract(title)
+                    data = resp.json()
+                    markets = data.get("markets", [])
+                    for m in markets:
+                        title = m.get("title", "")
+                        player, stat, line = self.parse_nba_contract(title)
 
-                    if player and stat and line is not None:
-                        yes_ask = float(m.get("yes_ask_dollars", 0.0))
-                        yes_bid = float(m.get("yes_bid_dollars", 0.0))
-                        no_ask = float(m.get("no_ask_dollars", 0.0))
-                        no_bid = float(m.get("no_bid_dollars", 0.0))
+                        if player and stat and line is not None:
+                            yes_ask = float(m.get("yes_ask_dollars", 0.0))
+                            yes_bid = float(m.get("yes_bid_dollars", 0.0))
+                            no_ask = float(m.get("no_ask_dollars", 0.0))
+                            no_bid = float(m.get("no_bid_dollars", 0.0))
 
-                        if yes_ask > 0.0 or yes_bid > 0.0:
-                            yes_ask_size = float(m.get("yes_ask_size_fp") or 0.0)
-                            yes_bid_size = float(m.get("yes_bid_size_fp") or 0.0)
-                            ask_usd = yes_ask * yes_ask_size
-                            bid_usd = yes_bid * yes_bid_size
-                            mid_prob = (yes_ask + yes_bid) / 2.0
+                            if yes_ask > 0.0 or yes_bid > 0.0:
+                                yes_ask_size = float(m.get("yes_ask_size_fp") or 0.0)
+                                yes_bid_size = float(m.get("yes_bid_size_fp") or 0.0)
+                                ask_usd = yes_ask * yes_ask_size
+                                bid_usd = yes_bid * yes_bid_size
+                                mid_prob = (yes_ask + yes_bid) / 2.0
 
-                            if player not in parsed_props:
-                                parsed_props[player] = {}
-                            if stat not in parsed_props[player]:
-                                parsed_props[player][stat] = {}
-                            
-                            parsed_props[player][stat][line] = {
-                                "player": player,
-                                "prop": stat,
-                                "line": line,
-                                "yes_ask": yes_ask,
-                                "yes_bid": yes_bid,
-                                "no_ask": no_ask,
-                                "no_bid": no_bid,
-                                "odds_type": "implied_prob",
-                                "book": "Kalshi",
-                                "prob": mid_prob,
-                                "ask_liquidity_usd": ask_usd,
-                                "bid_liquidity_usd": bid_usd
-                            }
-            except Exception as e:
-                logger_kalshi.error(f"Error fetching/parsing Kalshi series {ticker}: {e}")
+                                if player not in parsed_props:
+                                    parsed_props[player] = {}
+                                if stat not in parsed_props[player]:
+                                    parsed_props[player][stat] = {}
+
+                                parsed_props[player][stat][line] = {
+                                    "player": player,
+                                    "prop": stat,
+                                    "line": line,
+                                    "yes_ask": yes_ask,
+                                    "yes_bid": yes_bid,
+                                    "no_ask": no_ask,
+                                    "no_bid": no_bid,
+                                    "odds_type": "implied_prob",
+                                    "book": "Kalshi",
+                                    "prob": mid_prob,
+                                    "ask_liquidity_usd": ask_usd,
+                                    "bid_liquidity_usd": bid_usd
+                                }
+                    break
+                except Exception as e:
+                    logger_kalshi.error(f"Error fetching/parsing Kalshi series {ticker} (attempt {attempt + 1}): {e}")
+                    if attempt < max_retries:
+                        await asyncio.sleep(0.5 * (2 ** attempt))
+                        continue
 
             # The Micro-Sleep: Stagger requests by 0.5 seconds to respect rate limits
             await asyncio.sleep(0.5)

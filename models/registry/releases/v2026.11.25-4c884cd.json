@@ -3,7 +3,7 @@
   "git_sha": "4c884cd",
   "registered_at": "2026-11-25T17:34:53.229398+00:00",
   "promoted_at": "2026-11-25T17:34:53.229398+00:00",
-  "status": "champion",
+  "status": "archived",
   "model_dir": "models/wf_fold2",
   "feature_schema_version": "1.0.0",
   "train_seasons": [

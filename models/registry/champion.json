@@ -1,16 +1,17 @@
 {
-  "version_id": "v2026.11.25-4c884cd",
-  "git_sha": "4c884cd",
-  "registered_at": "2026-11-25T17:34:53.229398+00:00",
-  "promoted_at": "2026-11-25T17:34:53.229398+00:00",
+  "version_id": "v2026.11.29-5e91187-f3",
+  "git_sha": "5e91187",
+  "registered_at": "2026-11-29T07:51:48.652010+00:00",
+  "promoted_at": "2026-11-29T07:51:48.666541+00:00",
   "status": "champion",
-  "model_dir": "models/wf_fold2",
+  "model_dir": "models/wf_fold3",
   "feature_schema_version": "1.0.0",
   "train_seasons": [
     "2023-24",
-    "2024-25"
+    "2024-25",
+    "2025-26"
   ],
-  "training_samples": 55006,
+  "training_samples": 82988,
   "targets": [
     "pts",
     "reb",
@@ -21,60 +22,92 @@
     "tov"
   ],
   "artifact_checksums": {
-    "global_xpts_xgb.json": "756a40cd5d2443ba327029196082bc688fee80913867872e57a85f8cd0ed343b",
-    "global_xpts_lgb.txt": "968d082eace93cd400d35dfc35a8671779085656892da403ffc83b4bb7d7f029",
-    "global_xpts_meta.json": "14134157f81533216dbd4812efe6d2b86834e0728e1ce02761859b0899bc6c72",
-    "global_xpts.json": "756a40cd5d2443ba327029196082bc688fee80913867872e57a85f8cd0ed343b",
-    "global_xreb_xgb.json": "85b896ec714f049df80e10d528c3cd567b84ced6045f06d454cd27ec0f443c86",
-    "global_xreb_lgb.txt": "dc1be40b03585e40b364c0eb978445136c1d35ffe5e0dad2075ab8367b5f3287",
-    "global_xreb_meta.json": "58ab77f14c617ee9d738f370dd63d0e2dff17a6b5c066f704000b68ebb769834",
-    "global_xreb.json": "85b896ec714f049df80e10d528c3cd567b84ced6045f06d454cd27ec0f443c86",
-    "global_xast_xgb.json": "b8223266501f7fa526daa8e0bbf0baeb613f7f20f65e21c38c30953be8439925",
-    "global_xast_lgb.txt": "e8c74fbbe0a67e936ca3d5e052b6e4a9be65130d390baad778421d6acd02acc3",
-    "global_xast_meta.json": "979117c0fdaa6b1298fddcbc77d0b8f2a857540af1ae3e217aa94dab06cb46ab",
-    "global_xast.json": "b8223266501f7fa526daa8e0bbf0baeb613f7f20f65e21c38c30953be8439925",
-    "global_xfg3m_xgb.json": "68f30f21556c8550bdfc38d430e3661677d41810d4287abc5de54f9464ede929",
-    "global_xfg3m_lgb.txt": "be2ac56d2588f713fed15dd280bd7d9fe3addcfaf5647b11a78ad7e584a555a0",
-    "global_xfg3m_meta.json": "b482180eb998d32f5146c41f3b6a0629f2e18c5b372b1b7346c59419f5bb9de3",
-    "global_xfg3m.json": "68f30f21556c8550bdfc38d430e3661677d41810d4287abc5de54f9464ede929",
-    "global_xstl_xgb.json": "0ac12248458be9e3e92cd8ca1b88dd5dcac61abb1566e2b46809941d2cc4b899",
-    "global_xstl_lgb.txt": "4c38d3b956d9c8ebf7c6930e1c103a0e6a3fe6a17fbffe7aa383cc4fbe3ffa22",
-    "global_xstl_meta.json": "96bc8b8b10f34df9d5df1c5746e9ed144f8cba1ba7349c0c89845696f7e38003",
-    "global_xstl.json": "0ac12248458be9e3e92cd8ca1b88dd5dcac61abb1566e2b46809941d2cc4b899",
-    "global_xblk_xgb.json": "92b8cc7fe40f0aed7861085d2dc8fcf3bc54e64826fe7327f9a8e526798ef2bc",
-    "global_xblk_lgb.txt": "941fae1d81eeda8b99dd15e5e2a1fb8396b831a5460f8573c0fc490999ebc6e9",
-    "global_xblk_meta.json": "82ae2115a5d52b5349a18e8765dab22a7cba3cc65e1a813e1b4b73657f38b9ba",
-    "global_xblk.json": "92b8cc7fe40f0aed7861085d2dc8fcf3bc54e64826fe7327f9a8e526798ef2bc",
-    "global_xtov_xgb.json": "9f555bd0f19a9f33ef0e3dd5f9e25fc6e305fbe0e2fc869b2748a4d1ca90a0fd",
-    "global_xtov_lgb.txt": "e29936510392d4b2dc124774eb2ffe7970e1d4cd9abc5e65b2d0da80e36a8e1d",
-    "global_xtov_meta.json": "6240c012b331a2b771525265f4d43ac85c00d396164cea6dfa35f4f85799129a",
-    "global_xtov.json": "9f555bd0f19a9f33ef0e3dd5f9e25fc6e305fbe0e2fc869b2748a4d1ca90a0fd"
+    "global_xpts_xgb.json": "73d2d8849ff9ea9d82a4f6e86e5c1313c0c8837e7dc4b6ca8ceacbe5a79685d7",
+    "global_xpts_lgb.txt": "79531e7d2588bae1ea9d03f538a0b5eb042b9705fe26505c1170d8da42a09e0d",
+    "global_xpts_meta.json": "1b2806dfd7b88b0ad51df324ada0a5a425160cc502f221286c87cde13f69ec0f",
+    "global_xpts.json": "73d2d8849ff9ea9d82a4f6e86e5c1313c0c8837e7dc4b6ca8ceacbe5a79685d7",
+    "global_xreb_xgb.json": "abf9c7bfce8ccfd9d3525dfd616085dd195ba09ba2a94d36302c6938e5447b49",
+    "global_xreb_lgb.txt": "763f47d3baadf8ab2019e30577e96df6fa4aadf7fdbd60a1406478ee208ab469",
+    "global_xreb_meta.json": "39b47362f2fcd363ef81588619aa05f60bbbde170b54dda718bb9ff394d92008",
+    "global_xreb.json": "abf9c7bfce8ccfd9d3525dfd616085dd195ba09ba2a94d36302c6938e5447b49",
+    "global_xast_xgb.json": "f3e91b7a14a7721c6a972dfabd08c85ef38c0e489d814ae78006d630ab6c0d20",
+    "global_xast_lgb.txt": "e78e457f45552e326abdf875da44b568a05ae58e8cc11488f4f6128a03a20f2c",
+    "global_xast_meta.json": "ada1917b1c48249b459902640a16ab15b094e9374925cfac0127505d9b277c1c",
+    "global_xast.json": "f3e91b7a14a7721c6a972dfabd08c85ef38c0e489d814ae78006d630ab6c0d20",
+    "global_xfg3m_xgb.json": "7decde98d9b64f3cd0f17cabedee7af33c52ae1164452e48a48f1040283fa56b",
+    "global_xfg3m_lgb.txt": "18933fd72e5ec29d86035bdea86d8af65fa5bffaa5888655ded01634d37d02ca",
+    "global_xfg3m_meta.json": "c706e54da7cf0f0ff613c166606b94decb84c0aa612dc952cbd7ec6194685f2a",
+    "global_xfg3m.json": "7decde98d9b64f3cd0f17cabedee7af33c52ae1164452e48a48f1040283fa56b",
+    "global_xstl_xgb.json": "0dab5a726d082ef8aae4229fbe2b2e7d47dfdb07950fa68b236902a4fb22ac56",
+    "global_xstl_lgb.txt": "f479ca08ef573ec3e24f6063a8ba0e632f265e6c9fbe6ee0af9c72368e110d1a",
+    "global_xstl_meta.json": "3669410581ce3f8014afc38d253ec98cffbbea85bd77ef9bf2ae68677b5df314",
+    "global_xstl.json": "0dab5a726d082ef8aae4229fbe2b2e7d47dfdb07950fa68b236902a4fb22ac56",
+    "global_xblk_xgb.json": "52df55fcde1d95ed9f1125d5714fc7e3baa6ce07d1d54deea7762602edf77681",
+    "global_xblk_lgb.txt": "c583812bed79baebe341458bfe4330602a57b7c40235eca0fbdb956cc1ac9c84",
+    "global_xblk_meta.json": "197aa41b3b505355b8aafcaa565aa7f77f0ecdf688617336c6a04e5903baeb96",
+    "global_xblk.json": "52df55fcde1d95ed9f1125d5714fc7e3baa6ce07d1d54deea7762602edf77681",
+    "global_xtov_xgb.json": "522ed3c1567cdd07266b6810d6a3276ab2b4b44f47dd0772474e1d45d13797ca",
+    "global_xtov_lgb.txt": "1e3a95cfdc6b8269bc3e0fc3f932bac6487d394af9cd791b9a4b098ae7c8da11",
+    "global_xtov_meta.json": "40f6fbd356518b61c3b0b843797489335ea44afd0bb97ef87c7927cb022c00b4",
+    "global_xtov.json": "522ed3c1567cdd07266b6810d6a3276ab2b4b44f47dd0772474e1d45d13797ca"
   },
   "metrics": {
-    "overall_mae": 2.6242967420400256,
-    "overall_crps": 1.8871563377328853,
-    "ewma_mae": 2.663042766914526,
-    "brier_score": 0.243877,
+    "overall_mae": 2.8494045327168656,
+    "overall_crps": 2.018697211455184,
+    "ewma_mae": 2.953642362773115,
+    "brier_score": 0.23675266417488652,
     "by_stat": {
       "pts": {
-        "meta_mae": 4.594,
-        "ewma_mae": 4.678,
-        "sim_crps": 3.397
+        "meta_mae": 4.9997,
+        "ewma_mae": 5.2282,
+        "sim_crps": 3.5761,
+        "ece": 0.0394,
+        "brier": 0.2363
       },
       "reb": {
-        "meta_mae": 1.923,
-        "ewma_mae": 1.938,
-        "sim_crps": 1.338
+        "meta_mae": 2.0222,
+        "ewma_mae": 2.0696,
+        "sim_crps": 1.4203,
+        "ece": 0.0168,
+        "brier": 0.2378
       },
       "ast": {
-        "meta_mae": 1.355,
-        "ewma_mae": 1.373,
-        "sim_crps": 0.927
+        "meta_mae": 1.5263,
+        "ewma_mae": 1.5632,
+        "sim_crps": 1.0598,
+        "ece": 0.0414,
+        "brier": 0.2362
+      },
+      "fg3m": {
+        "meta_mae": 1.1877,
+        "ewma_mae": 1.4012,
+        "sim_crps": 0.7792,
+        "ece": 0.0487,
+        "brier": 0.2128
+      },
+      "stl": {
+        "meta_mae": 0.796,
+        "ewma_mae": 0.8269,
+        "sim_crps": 0.5065,
+        "ece": 0.0328,
+        "brier": 0.2241
+      },
+      "blk": {
+        "meta_mae": 0.5748,
+        "ewma_mae": 0.5852,
+        "sim_crps": 0.348,
+        "ece": 0.0533,
+        "brier": 0.1951
+      },
+      "tov": {
+        "meta_mae": 1.0378,
+        "ewma_mae": 1.0833,
+        "sim_crps": 0.6978,
+        "ece": 0.0416,
+        "brier": 0.2339
       }
-    },
-    "marginal_log_loss": 0.685933,
-    "marginal_ece": 0.04549
+    }
   },
-  "notes": "Clean Phase 1 Fold 2 walk-forward ensemble (strictly point-in-time, schema 1.0.0)",
+  "notes": "Fold 3 (2023-24..2025-26) with rotation OOF CRPS dispersion calibration; strictly beats v2026.11.25-4c884cd on 2026-27 OOS MAE, CRPS, Brier & ECE.",
   "conditional_copula_artifact": "models/registry/conditional_copula_fold2.json"
 }

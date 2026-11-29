@@ -133,23 +133,41 @@ def rebuild_nba_reference_stats(
     return payload
 
 
+def resolve_reference_seasons(explicit_seasons: List[str] | None = None) -> List[str]:
+    """Defaults to the active champion's train_seasons so covariate PSI stays aligned with deployed weights."""
+    if explicit_seasons:
+        return list(explicit_seasons)
+    champion = ModelRegistry().get_champion()
+    if isinstance(champion, dict) and champion.get("train_seasons"):
+        return [str(s) for s in champion["train_seasons"]]
+    return ["2023-24", "2024-25"]
+
+
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description="Rebuild stratified DriftMonitor reference_stats.json")
     parser.add_argument("--output", default="models/registry/reference_stats.json")
     parser.add_argument("--min-roll-min", type=float, default=15.0)
+    parser.add_argument(
+        "--seasons",
+        nargs="+",
+        default=None,
+        help="Explicit NBA seasons; defaults to champion.json train_seasons so PSI matches deployed weights.",
+    )
     args = parser.parse_args()
 
     db_uri = os.getenv("POSTGRES_URI") or os.getenv("DATABASE_URL") or "postgresql+psycopg2://postgres:password@localhost:5432/sports_db"
     if db_uri.startswith("postgres://"):
         db_uri = db_uri.replace("postgres://", "postgresql+psycopg2://", 1)
 
+    seasons = resolve_reference_seasons(args.seasons)
     payload = rebuild_nba_reference_stats(
         db_uri=db_uri,
         output_path=args.output,
+        train_seasons=seasons,
         min_roll_min=args.min_roll_min,
     )
-    print("Rebuilt reference_stats:", args.output, "n_rows:", payload["n_rows"])
+    print("Rebuilt reference_stats:", args.output, "seasons:", seasons, "n_rows:", payload["n_rows"])
     for k, v in payload["features"].items():
         print(f"  {k}: mean={v['mean']:.4f}, std={v['std']:.4f}, degenerate={v['degenerate']}")
     print("Stratified targets:", list(payload.get("by_target", {}).keys()))

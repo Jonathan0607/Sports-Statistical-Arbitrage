@@ -219,6 +219,7 @@ class ModelRegistry:
         training_samples: Optional[int] = None,
         promote_if_empty: bool = False,
         notes: Optional[str] = None,
+        conditional_copula_artifact: Optional[str] = None,
     ) -> Dict[str, Any]:
         checksums, meta_summary = self.scan_model_artifacts(model_dir)
         resolved_sha = git_sha or resolve_git_short_sha()
@@ -271,6 +272,8 @@ class ModelRegistry:
             "metrics": normalized_metrics,
             "notes": notes,
         }
+        if conditional_copula_artifact:
+            manifest["conditional_copula_artifact"] = conditional_copula_artifact
 
         release_path = os.path.join(self.releases_dir, f"{resolved_version}.json")
         _atomic_write_json(release_path, manifest)
@@ -299,6 +302,7 @@ class ModelRegistry:
         verify_files: bool = True,
         require_beat_ewma: bool = True,
         require_beat_champion: bool = True,
+        baseline_metrics: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Validates promotion gates and atomically promotes challenger to champion."""
         index = self._load_index()
@@ -339,7 +343,7 @@ class ModelRegistry:
             if current_champ.get("version_id") == version_id:
                 return current_champ
 
-            p_metrics = current_champ.get("metrics", {})
+            p_metrics = baseline_metrics if baseline_metrics is not None else current_champ.get("metrics", {})
             p_mae = float(p_metrics["overall_mae"])
             p_crps = float(p_metrics["overall_crps"])
             p_brier = p_metrics.get("brier_score")

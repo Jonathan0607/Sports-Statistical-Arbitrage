@@ -58,7 +58,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     libpq5 \
     curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /app/logs /app/benchmarks /app/docs
 
 COPY --from=builder /opt/venv /opt/venv
 COPY infrastructure/ infrastructure/

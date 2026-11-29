@@ -60,7 +60,13 @@ class RiskGuardrails:
 
     def is_kill_switch_active(self) -> bool:
         env_flag = os.getenv("OMS_KILL_SWITCH", "").strip().lower() in ("1", "true", "yes", "on")
-        file_flag = bool(self.limits.kill_switch_file and os.path.exists(self.limits.kill_switch_file))
+        env_path = os.getenv("OMS_KILL_SWITCH_PATH", "").strip()
+        ks_path = (
+            env_path
+            if (env_path and self.limits.kill_switch_file == ".oms_kill_switch")
+            else self.limits.kill_switch_file
+        )
+        file_flag = bool(ks_path and os.path.exists(ks_path))
         return env_flag or file_flag
 
     def _is_drift_fallback_active(self, drift_report: Optional[Dict[str, Any]] = None) -> bool:

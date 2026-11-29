@@ -15,14 +15,14 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password
-      POSTGRES_DB: quant_engine
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: sports_db
     ports:
       - "5432:5432"
     volumes:
       - ./pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d quant_engine"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d sports_db"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -39,11 +39,16 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+    volumes:
+      - ./logs:/app/logs
     environment:
-      - MODEL_DIR=models/wf_fold2
-      - POSTGRES_URI=postgresql+psycopg2://postgres:password@postgres:5432/quant_engine
+      - MODEL_DIR=${MODEL_DIR:-models/wf_fold2}
+      - POSTGRES_URI=postgresql+psycopg2://postgres:${POSTGRES_PASSWORD:-password}@postgres:5432/sports_db
+      - DATABASE_URL=postgresql+psycopg2://postgres:${POSTGRES_PASSWORD:-password}@postgres:5432/sports_db
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - DRIFT_LOG_PREDICTIONS=${DRIFT_LOG_PREDICTIONS:-true}
+      - DRIFT_TELEMETRY_URI=sqlite:///logs/prediction_telemetry.sqlite
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
       interval: 10s
@@ -51,10 +56,56 @@ services:
       retries: 5
       start_period: 15s
 
+  oms-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["oms"]
+    restart: unless-stopped
+    depends_on:
+      inference-api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./logs:/app/logs
+      - ${HOME}/.kalshi:/root/.kalshi:ro
+    command:
+      [
+        "python",
+        "-m",
+        "src.oms.runner",
+        "--env",
+        "${KALSHI_ENV:-demo}",
+        "--inference-url",
+        "http://inference-api:8000",
+        "--poll-interval",
+        "30",
+      ]
+    environment:
+      - POSTGRES_URI=postgresql+psycopg2://postgres:${POSTGRES_PASSWORD:-password}@postgres:5432/sports_db
+      - DATABASE_URL=postgresql+psycopg2://postgres:${POSTGRES_PASSWORD:-password}@postgres:5432/sports_db
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KALSHI_API_KEY=${KALSHI_API_KEY:-}
+      - KALSHI_PRIVATE_KEY_PATH=${KALSHI_CONTAINER_KEY_PATH:-/root/.kalshi/demo.pem}
+      - OMS_KILL_SWITCH=${OMS_KILL_SWITCH:-false}
+      - OMS_KILL_SWITCH_PATH=${OMS_KILL_SWITCH_PATH:-/app/logs/.oms_kill_switch}
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
+      - DISCORD_DRIFT_WEBHOOK_URL=${DISCORD_DRIFT_WEBHOOK_URL:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, sys; sys.exit(1 if os.path.exists(os.getenv('OMS_KILL_SWITCH_PATH', '.oms_kill_switch')) else 0)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
   hfp-poller:
     build:
       context: .
       dockerfile: Dockerfile
+    profiles: ["legacy-poller"]
     restart: unless-stopped
     depends_on:
       inference-api:
@@ -64,6 +115,6 @@ services:
     command: ["python", "scrapers/hfp_poller.py", "--inference-url", "http://inference-api:8000"]
     environment:
       - INFERENCE_URL=http://inference-api:8000
-      - POSTGRES_URI=postgresql+psycopg2://postgres:password@postgres:5432/quant_engine
+      - POSTGRES_URI=postgresql+psycopg2://postgres:${POSTGRES_PASSWORD:-password}@postgres:5432/sports_db
       - REDIS_HOST=redis
       - REDIS_PORT=6379

@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
+import argparse
 import os
 import sys
 import logging
+from datetime import datetime, timezone
 import pandas as pd
 import numpy as np
 import sqlalchemy
 from dotenv import load_dotenv
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from src.feature_contract import infer_season_from_timestamp
 
 # Load environment variables
 load_dotenv()
@@ -35,11 +40,35 @@ class MockRequests:
 nba_http.requests = MockRequests
 
 # Normalizing connection string for SQLAlchemy context managers
-DB_URI = os.getenv("POSTGRES_URI", "postgresql+psycopg2://postgres:postgres@localhost:5432/sports_db")
+DB_URI = os.getenv("POSTGRES_URI") or os.getenv("DATABASE_URL") or "postgresql+psycopg2://postgres:password@localhost:5432/sports_db"
 if DB_URI.startswith("postgres://"):
     DB_URI = DB_URI.replace("postgres://", "postgresql+psycopg2://", 1)
 
 engine = sqlalchemy.create_engine(DB_URI)
+
+_TEAM_ABBR_MAP = {
+    "BRK": "BKN",
+    "PHO": "PHX",
+    "CHO": "CHA",
+    "GS": "GSW",
+    "NY": "NYK",
+    "NO": "NOP",
+    "SA": "SAS",
+    "UTAH": "UTA",
+    "WSH": "WAS",
+}
+
+
+def get_default_nba_seasons(start_year: int = 2023, now_dt: datetime | None = None) -> list[str]:
+    """Builds NBA season tags dynamically from start_year through current active NBA season."""
+    current = infer_season_from_timestamp(now_dt or datetime.now(timezone.utc))
+    end_start_year = int(current.split("-")[0])
+    return [f"{y}-{str(y + 1)[-2:]}" for y in range(start_year, max(start_year, end_start_year) + 1)]
+
+
+def normalize_nba_team_abbrev(abbrev: str | None) -> str:
+    raw = str(abbrev or "").strip().upper()
+    return _TEAM_ABBR_MAP.get(raw, raw)
 
 def extract_minutes(min_str) -> float:
     """Parses string 'MM:SS' or raw float values from NBA API logs safely."""
@@ -55,10 +84,24 @@ def extract_minutes(min_str) -> float:
     except Exception:
         return 0.0
 
-def backfill_season_logs(season: str, season_type: str):
-    """Fetches full box score logs from API for a specific season and upserts to Postgres."""
+def _parse_matchup_teams(matchup: str, team_map: dict[str, int]) -> tuple[int | None, int | None]:
+    raw = str(matchup or "")
+    if " @ " in raw:
+        away_raw, home_raw = raw.split(" @ ", 1)
+    elif " vs. " in raw:
+        home_raw, away_raw = raw.split(" vs. ", 1)
+    else:
+        return None, None
+    home_id = team_map.get(normalize_nba_team_abbrev(home_raw))
+    away_id = team_map.get(normalize_nba_team_abbrev(away_raw))
+    return home_id, away_id
+
+
+def backfill_season_logs(season: str, season_type: str, target_engine: sqlalchemy.Engine | None = None) -> pd.DataFrame:
+    """Fetches full box score logs from API for a specific season and upserts games/players/logs to Postgres."""
+    db_engine = target_engine or engine
     logger.info(f"Querying stats.nba.com for {season} {season_type} dataset...")
-    
+
     try:
         raw_log = leaguegamelog.LeagueGameLog(
             season=season,
@@ -68,43 +111,81 @@ def backfill_season_logs(season: str, season_type: str):
         df = raw_log.get_data_frames()[0]
     except Exception as e:
         logger.error(f"Failed pulling data from NBA API endpoint for {season} {season_type}: {e}")
-        return
+        return pd.DataFrame()
 
     if df.empty:
         logger.warning(f"No records returned for {season} {season_type}")
-        return
+        return pd.DataFrame()
 
+    df = df.copy()
+    df["season"] = season
     logger.info(f"Ingesting {len(df)} prospective logs for {season} {season_type}...")
-    
-    with engine.begin() as conn:
-        # Step 1: Ensure missing entities are registered in 'players' table
-        unique_players = df[['PLAYER_ID', 'PLAYER_NAME', 'TEAM_ABBREVIATION']].drop_duplicates()
-        for _, row in unique_players.iterrows():
-            pid, pname, team = str(row['PLAYER_ID']), str(row['PLAYER_NAME']), str(row['TEAM_ABBREVIATION'])
-            
+
+    with db_engine.begin() as conn:
+        team_rows = conn.execute(
+            sqlalchemy.text("SELECT team_id, abbreviation FROM teams WHERE sport = 'NBA' OR sport IS NULL")
+        ).fetchall()
+        team_map = {normalize_nba_team_abbrev(r[1]): int(r[0]) for r in team_rows if r[1]}
+
+        # Step 0: Upsert parent game rows first so player_game_logs FK always succeeds
+        unique_games = df[['GAME_ID', 'GAME_DATE', 'MATCHUP']].drop_duplicates(subset=['GAME_ID'])
+        for _, g_row in unique_games.iterrows():
+            home_id, away_id = _parse_matchup_teams(str(g_row['MATCHUP']), team_map)
+            if not home_id or not away_id:
+                continue
             conn.execute(
                 sqlalchemy.text("""
-                    INSERT INTO players (master_player_id, full_name, team_abbrev, position)
-                    VALUES (:pid, :name, :team, 'G-F')
-                    ON CONFLICT (master_player_id) DO UPDATE 
-                    SET team_abbrev = EXCLUDED.team_abbrev;
+                    INSERT INTO games (game_id, sport, home_team_id, away_team_id, game_status, start_time, season)
+                    VALUES (:game_id, 'NBA', :home_id, :away_id, 'FINAL', :start_time, :season)
+                    ON CONFLICT (game_id) DO UPDATE SET
+                        season = EXCLUDED.season,
+                        start_time = EXCLUDED.start_time,
+                        home_team_id = EXCLUDED.home_team_id,
+                        away_team_id = EXCLUDED.away_team_id;
                 """),
-                {"pid": pid, "name": pname, "team": team}
+                {
+                    "game_id": int(g_row['GAME_ID']),
+                    "home_id": home_id,
+                    "away_id": away_id,
+                    "start_time": pd.to_datetime(g_row['GAME_DATE'], utc=True),
+                    "season": season,
+                },
             )
-            
-            for book in ['DraftKings', 'PrizePicks', 'Pinnacle']:
+
+        # Step 1: Ensure missing entities & rookies are registered in 'players' with resolved current_team_id
+        unique_players = df[['PLAYER_ID', 'PLAYER_NAME', 'TEAM_ABBREVIATION']].drop_duplicates()
+        for _, row in unique_players.iterrows():
+            pid = str(row['PLAYER_ID'])
+            pname = str(row['PLAYER_NAME'])
+            team = normalize_nba_team_abbrev(row['TEAM_ABBREVIATION'])
+            tid = team_map.get(team)
+
+            conn.execute(
+                sqlalchemy.text("""
+                    INSERT INTO players (master_player_id, full_name, team_abbrev, position, sport, is_active, current_team_id)
+                    VALUES (:pid, :name, :team, 'SG', 'NBA', TRUE, :tid)
+                    ON CONFLICT (master_player_id) DO UPDATE
+                    SET full_name = EXCLUDED.full_name,
+                        team_abbrev = EXCLUDED.team_abbrev,
+                        current_team_id = COALESCE(EXCLUDED.current_team_id, players.current_team_id),
+                        is_active = TRUE;
+                """),
+                {"pid": pid, "name": pname, "team": team, "tid": tid}
+            )
+
+            for book in ['DraftKings', 'PrizePicks', 'Pinnacle', 'Kalshi']:
                 conn.execute(
                     sqlalchemy.text("""
-                        INSERT INTO player_mappings (book_name, remote_player_name, master_player_id)
-                        VALUES (:book, :remote_name, :pid)
+                        INSERT INTO player_mappings (book_name, remote_player_name, master_player_id, remote_player_id)
+                        VALUES (:book, :remote_name, :pid, :pid)
                         ON CONFLICT (book_name, remote_player_name) DO NOTHING;
                     """),
                     {"book": book, "remote_name": pname, "pid": pid}
                 )
                 conn.execute(
                     sqlalchemy.text("""
-                        INSERT INTO player_mappings (book_name, remote_player_name, master_player_id)
-                        VALUES (:book, :remote_name, :pid)
+                        INSERT INTO player_mappings (book_name, remote_player_name, master_player_id, remote_player_id)
+                        VALUES (:book, :remote_name, :pid, :pid)
                         ON CONFLICT (book_name, remote_player_name) DO NOTHING;
                     """),
                     {"book": book, "remote_name": pname.lower(), "pid": pid}
@@ -183,16 +264,26 @@ def backfill_season_logs(season: str, season_type: str):
             conn.execute(upsert_stmt, records[i:i+batch_size])
 
         logger.info(f"Successfully upserted {len(records)} game logs for {season} {season_type}.")
+    return df
 
-def backfill_all_seasons(seasons: list = None):
+
+def backfill_all_seasons(seasons: list | None = None, target_engine: sqlalchemy.Engine | None = None) -> pd.DataFrame:
     """Executes full backfill sweep across requested seasons for Regular Season and Playoffs."""
     if seasons is None:
-        seasons = ['2023-24', '2024-25', '2025-26']
+        seasons = get_default_nba_seasons()
 
+    frames = []
     for season in seasons:
-        backfill_season_logs(season, 'Regular Season')
-        backfill_season_logs(season, 'Playoffs')
+        for stype in ('Regular Season', 'Playoffs'):
+            sub = backfill_season_logs(season, stype, target_engine=target_engine)
+            if not sub.empty:
+                frames.append(sub)
     logger.info("Multi-season player game logs ingestion sync complete.")
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
 
 if __name__ == "__main__":
-    backfill_all_seasons()
+    parser = argparse.ArgumentParser(description="Backfill NBA player box-score logs cleanly")
+    parser.add_argument("--seasons", nargs="+", default=None, help="Explicit seasons e.g. 2025-26 2026-27")
+    args = parser.parse_args()
+    backfill_all_seasons(seasons=args.seasons)

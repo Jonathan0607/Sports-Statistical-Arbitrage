@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
+import argparse
 import os
 import sys
 import logging
+from datetime import datetime, timezone
 import pandas as pd
 import numpy as np
 import sqlalchemy
 from dotenv import load_dotenv
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from src.feature_contract import infer_season_from_timestamp
 
 # Load environment variables
 load_dotenv()
@@ -35,11 +40,17 @@ class MockRequests:
 nba_http.requests = MockRequests
 
 # Normalizing connection string for SQLAlchemy context managers
-DB_URI = os.getenv("POSTGRES_URI", "postgresql+psycopg2://postgres:postgres@localhost:5432/sports_db")
+DB_URI = os.getenv("POSTGRES_URI") or os.getenv("DATABASE_URL") or "postgresql+psycopg2://postgres:password@localhost:5432/sports_db"
 if DB_URI.startswith("postgres://"):
     DB_URI = DB_URI.replace("postgres://", "postgresql+psycopg2://", 1)
 
 engine = sqlalchemy.create_engine(DB_URI)
+
+
+def _default_nba_seasons(start_year: int = 2023) -> list[str]:
+    current = infer_season_from_timestamp(datetime.now(timezone.utc))
+    end_year = int(current.split("-")[0])
+    return [f"{y}-{str(y + 1)[-2:]}" for y in range(start_year, max(start_year, end_year) + 1)]
 
 def extract_minutes(min_str) -> float:
     """Parses string 'MM:SS' or raw float values from NBA API logs safely."""
@@ -55,16 +66,17 @@ def extract_minutes(min_str) -> float:
     except Exception:
         return 0.0
 
-def backfill_games_and_fetch_df(seasons: list = None) -> pd.DataFrame:
+def backfill_games_and_fetch_df(seasons: list = None, target_engine: sqlalchemy.Engine = None) -> pd.DataFrame:
     if seasons is None:
-        seasons = ['2023-24', '2024-25', '2025-26']
+        seasons = _default_nba_seasons()
 
+    db_engine = target_engine or engine
     logger.info(f"Querying stats.nba.com to backfill games table for seasons: {seasons}...")
-    
-    # Load team abbreviations map
-    with engine.connect() as conn:
-        res = conn.execute(sqlalchemy.text("SELECT team_id, abbreviation FROM teams"))
-        team_map = {row[1]: row[0] for row in res}
+
+    # Load NBA team abbreviations map (explicit sport='NBA' prevents cross-league collisions)
+    with db_engine.connect() as conn:
+        res = conn.execute(sqlalchemy.text("SELECT team_id, abbreviation FROM teams WHERE sport = 'NBA' OR sport IS NULL"))
+        team_map = {str(row[1]).upper(): int(row[0]) for row in res if row[1]}
 
     all_dfs = []
 
@@ -94,7 +106,7 @@ def backfill_games_and_fetch_df(seasons: list = None) -> pd.DataFrame:
     logger.info(f"Found {len(unique_games)} unique games across {seasons}.")
 
     success_count = 0
-    with engine.begin() as conn:
+    with db_engine.begin() as conn:
         for _, row in unique_games.iterrows():
             game_id = int(row['GAME_ID'])
             matchup = row['MATCHUP']
@@ -139,14 +151,15 @@ def backfill_games_and_fetch_df(seasons: list = None) -> pd.DataFrame:
     logger.info(f"Successfully backfilled {success_count} games into games table.")
     return df
 
-def backfill_matchup_metrics(df: pd.DataFrame):
+def backfill_matchup_metrics(df: pd.DataFrame, target_engine: sqlalchemy.Engine = None):
     if df.empty:
         logger.warning("Dataframe is empty. Skipping metrics calculation.")
         return
-        
+
+    db_engine = target_engine or engine
     logger.info("Computing and backfilling team matchup metrics from API logs...")
-    
-    with engine.begin() as conn:
+
+    with db_engine.begin() as conn:
         # Classify player positions based on average stats in db
         logger.info("Classifying player positions based on stats...")
         conn.execute(
@@ -172,12 +185,12 @@ def backfill_matchup_metrics(df: pd.DataFrame):
         )
         
     # Load player positions from DB
-    with engine.connect() as conn:
+    with db_engine.connect() as conn:
         res = conn.execute(sqlalchemy.text("SELECT master_player_id, position FROM players")).fetchall()
         player_positions = {row[0]: row[1] for row in res}
-        
-        # Load team abbreviations mapping
-        res_teams = conn.execute(sqlalchemy.text("SELECT team_id, abbreviation FROM teams")).fetchall()
+
+        # Load NBA team abbreviations mapping
+        res_teams = conn.execute(sqlalchemy.text("SELECT team_id, abbreviation FROM teams WHERE sport = 'NBA' OR sport IS NULL")).fetchall()
         team_map = {row[1]: row[0] for row in res_teams}
         team_id_to_abbrev = {row[0]: row[1] for row in res_teams}
 
@@ -218,8 +231,8 @@ def backfill_matchup_metrics(df: pd.DataFrame):
             'pts_c': pts_c
         }
         
-    with engine.connect() as conn:
-        games_query = "SELECT game_id, home_team_id, away_team_id, start_time, season FROM games ORDER BY start_time ASC"
+    with db_engine.connect() as conn:
+        games_query = "SELECT game_id, home_team_id, away_team_id, start_time, season FROM games WHERE sport = 'NBA' OR sport IS NULL ORDER BY start_time ASC"
         games_df = pd.read_sql(games_query, conn)
         
     team_allowed_history = {abbrev: [] for abbrev in team_map}
@@ -357,18 +370,23 @@ def backfill_matchup_metrics(df: pd.DataFrame):
             points_allowed_vs_pf = EXCLUDED.points_allowed_vs_pf,
             points_allowed_vs_c = EXCLUDED.points_allowed_vs_c;
     """)
-    with engine.begin() as conn:
+    with db_engine.begin() as conn:
         for i in range(0, len(rows_to_insert), batch_size):
             conn.execute(upsert_stmt, rows_to_insert[i:i+batch_size])
-            
+
     logger.info("Successfully backfilled team_matchup_metrics table.")
+
 
 def main(seasons: list = None):
     if seasons is None:
-        seasons = ['2023-24', '2024-25', '2025-26']
+        seasons = _default_nba_seasons()
     df = backfill_games_and_fetch_df(seasons=seasons)
     backfill_matchup_metrics(df)
     logger.info("Backfill of games and matchup metrics completed successfully.")
 
+
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Backfill NBA games and team_matchup_metrics")
+    parser.add_argument("--seasons", nargs="+", default=None, help="Explicit seasons e.g. 2025-26 2026-27")
+    args = parser.parse_args()
+    main(seasons=args.seasons)

@@ -25,7 +25,13 @@ async def sync_postgres_to_redis(league: str = "NBA"):
 
     redis_host = os.getenv("REDIS_HOST", "localhost")
     redis_port = int(os.getenv("REDIS_PORT", 6379))
-    redis_client = aioredis.Redis(host=redis_host, port=redis_port, decode_responses=True)
+    redis_password = os.getenv("REDIS_PASSWORD") or None
+    redis_client = aioredis.Redis(
+        host=redis_host,
+        port=redis_port,
+        password=redis_password,
+        decode_responses=True,
+    )
 
     logger.info(f"Querying PostgreSQL for historical player matrices ({league_key}, regulation={reg_minutes:.1f}m)...")
     engine = sqlalchemy.create_engine(db_uri)
@@ -65,8 +71,11 @@ async def sync_postgres_to_redis(league: str = "NBA"):
         records = group.drop(columns=['rn']).to_dict(orient='records')
         pipe.set(f"player:history:{player_id}", json.dumps(records))
 
-    await pipe.execute()
-    logger.info(f"Successfully synced {len(grouped)} player matrices to Redis for {league_key}.")
+    try:
+        await pipe.execute()
+        logger.info(f"Successfully synced {len(grouped)} player matrices to Redis for {league_key}.")
+    finally:
+        await redis_client.aclose()
 
 if __name__ == "__main__":
     target_league = sys.argv[1] if len(sys.argv) > 1 else "NBA"

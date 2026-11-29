@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import signal
 import time
 import uuid
 from datetime import datetime, timezone
@@ -683,6 +684,43 @@ async def preflight_sandbox_connectivity(kalshi_client: KalshiClient) -> Dict[st
     }
 
 
+def _install_shutdown_handlers(
+    loop: asyncio.AbstractEventLoop,
+    stop_event: asyncio.Event,
+) -> list[tuple[signal.Signals, Any]]:
+    """Installs non-blocking SIGTERM/SIGINT handlers that trigger graceful runner shutdown."""
+    registered: list[tuple[signal.Signals, Any]] = []
+
+    def _request_stop(signum: int) -> None:
+        if not stop_event.is_set():
+            logger.warning(f"Received shutdown signal ({signum}); finishing cycle cleanly...")
+            stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _request_stop, sig.value)
+            registered.append((sig, "loop"))
+        except (NotImplementedError, RuntimeError, ValueError):
+            prev = signal.getsignal(sig)
+            signal.signal(sig, lambda s, _f: _request_stop(s))
+            registered.append((sig, prev))
+    return registered
+
+
+def _cleanup_shutdown_handlers(
+    loop: asyncio.AbstractEventLoop,
+    registered: list[tuple[signal.Signals, Any]],
+) -> None:
+    for sig, mode in registered:
+        try:
+            if mode == "loop":
+                loop.remove_signal_handler(sig)
+            else:
+                signal.signal(sig, mode)
+        except Exception:
+            pass
+
+
 async def async_main(
     args: argparse.Namespace,
     *,
@@ -692,6 +730,7 @@ async def async_main(
     drift_monitor: Optional[DriftMonitor] = None,
     auto_report_path: Optional[str] = "docs/sandbox_performance.md",
     auto_json_report_path: Optional[str] = "benchmarks/sandbox_performance.json",
+    shutdown_event: Optional[asyncio.Event] = None,
 ) -> Optional[Dict[str, Any]]:
     dry_run = not args.no_dry_run
     default_demo_key = os.path.expanduser("~/.kalshi/demo.pem")
@@ -719,6 +758,9 @@ async def async_main(
         live_armed=args.live_armed,
         private_key_path=key_path,
     )
+    stop_event = shutdown_event or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    signal_regs = _install_shutdown_handlers(loop, stop_event)
     last_res: Optional[Dict[str, Any]] = None
     try:
         preflight = await preflight_sandbox_connectivity(kc)
@@ -729,7 +771,7 @@ async def async_main(
             max_stale_days = 7.0
         maker_cancel_ev = float(getattr(args, "maker_cancel_ev_threshold", 0.0))
 
-        while True:
+        while not stop_event.is_set():
             predict_reqs: Optional[List[Dict[str, Any]]] = None
             rungs_map: Optional[Dict[tuple, List[Dict[str, Any]]]] = None
             disc_telemetry: Optional[Dict[str, Any]] = None
@@ -762,10 +804,24 @@ async def async_main(
             )
             last_res = res
             logger.info(f"OMS cycle completed: {res}")
-            if args.once:
+            if args.once or stop_event.is_set():
                 break
-            await asyncio.sleep(args.poll_interval)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=float(args.poll_interval))
+            except asyncio.TimeoutError:
+                continue
     finally:
+        if stop_event.is_set() and not dry_run:
+            try:
+                cancelled_ids = await kc.cancel_all_open_orders()
+                if last_res is not None:
+                    last_res["cancelled_on_shutdown"] = list(cancelled_ids)
+                for oid in cancelled_ids:
+                    reconciler.mark_order_cancelled_by_kalshi_id(oid, reason="graceful_shutdown")
+                logger.warning(f"Graceful shutdown cancelled {len(cancelled_ids)} resting open orders.")
+            except Exception as exc:
+                logger.error(f"Graceful shutdown cancel-all failed: {exc}")
+        _cleanup_shutdown_handlers(loop, signal_regs)
         if owns_kc:
             await kc.aclose()
     return last_res

@@ -1,4 +1,5 @@
 # src/train_global_model.py
+import argparse
 import json
 import logging
 import os
@@ -6,17 +7,18 @@ import sys
 
 import lightgbm as lgb
 import numpy as np
-import optuna
 import pandas as pd
-import scipy.stats as stats
 import sqlalchemy
 import xgboost as xgb
 from dotenv import load_dotenv
+from scipy.optimize import minimize_scalar
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import TimeSeriesSplit
 
 # Add project root to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src.evaluate_fast import _compute_crps_batch
 
 from src.feature_contract import (
     CATEGORICAL_ID_COLUMNS,
@@ -181,15 +183,16 @@ def train_global_ensemble(
             target_xgb_params.pop("enable_categorical", None)
 
         if target_key in custom_config:
-            if "xgb_params" in custom_config[target_key]:
-                target_xgb_params.update(custom_config[target_key]["xgb_params"])
-            if "lgb_params" in custom_config[target_key]:
-                target_lgb_params.update(custom_config[target_key]["lgb_params"])
+            cfg_t = custom_config[target_key]
+            target_xgb_params.update(cfg_t.get("xgb") or cfg_t.get("xgb_params") or {})
+            target_lgb_params.update(cfg_t.get("lgb") or cfg_t.get("lgb_params") or {})
         else:
-            if "xgb_params" in custom_config:
-                target_xgb_params.update(custom_config["xgb_params"])
-            if "lgb_params" in custom_config:
-                target_lgb_params.update(custom_config["lgb_params"])
+            target_xgb_params.update(custom_config.get("xgb") or custom_config.get("xgb_params") or {})
+            target_lgb_params.update(custom_config.get("lgb") or custom_config.get("lgb_params") or {})
+        target_xgb_params["objective"] = "reg:absoluteerror"
+        target_xgb_params["eval_metric"] = "mae"
+        target_lgb_params["objective"] = "regression_l1"
+        target_lgb_params["metric"] = "mae"
 
         all_dfs = []
         for pid, df_p in all_player_dfs.items():
@@ -246,6 +249,9 @@ def train_global_ensemble(
         oof_lgb = []
         oof_y = []
         oof_indices = []
+        xgb_best_rounds = []
+        lgb_best_rounds = []
+        fold_lgb_params = {k: v for k, v in target_lgb_params.items() if k != "n_estimators"}
 
         logger.info(f"Generating OOF residual predictions via {n_splits}-split date-grouped TimeSeriesSplit for {target_key}...")
         for train_idx, val_idx in _iter_grouped_time_splits(train_df, n_splits=n_splits):
@@ -259,17 +265,21 @@ def train_global_ensemble(
             fold_xgb = xgb.XGBRegressor(**{**target_xgb_params, "n_estimators": 500, "early_stopping_rounds": 20})
             fold_xgb.fit(X_es_train, y_es_train, eval_set=[(X_es_val, y_es_val)], verbose=False)
             pred_xgb_val = fold_xgb.predict(X_f_val)
+            if getattr(fold_xgb, "best_iteration", None) is not None:
+                xgb_best_rounds.append(max(20, int(fold_xgb.best_iteration) + 1))
 
             dtrain_f = lgb.Dataset(X_es_train, label=y_es_train)
             dval_f = lgb.Dataset(X_es_val, label=y_es_val, reference=dtrain_f)
             fold_lgb = lgb.train(
-                target_lgb_params,
+                fold_lgb_params,
                 dtrain_f,
                 num_boost_round=500,
                 valid_sets=[dval_f],
                 callbacks=[lgb.early_stopping(20, verbose=False)],
             )
             pred_lgb_val = fold_lgb.predict(X_f_val)
+            if getattr(fold_lgb, "best_iteration", None) and int(fold_lgb.best_iteration) > 0:
+                lgb_best_rounds.append(max(20, int(fold_lgb.best_iteration)))
 
             oof_xgb.extend(pred_xgb_val)
             oof_lgb.extend(pred_lgb_val)
@@ -282,14 +292,26 @@ def train_global_ensemble(
         meta_learner = Ridge(alpha=1.0)
         meta_learner.fit(stacked_oof, oof_y_arr)
 
-        logger.info(f"Fitting final full-dataset XGBoost and LightGBM models for {target_key}...")
-        final_xgb = xgb.XGBRegressor(**{**target_xgb_params, "n_estimators": 150})
+        final_xgb_rounds = (
+            max(20, int(round(np.mean(xgb_best_rounds))))
+            if xgb_best_rounds
+            else int(target_xgb_params.get("n_estimators", 150))
+        )
+        final_lgb_rounds = (
+            max(20, int(round(np.mean(lgb_best_rounds))))
+            if lgb_best_rounds
+            else int(target_lgb_params.get("n_estimators", 250))
+        )
+        logger.info(
+            f"Fitting final XGBoost ({final_xgb_rounds} rounds) & LightGBM ({final_lgb_rounds} rounds) for {target_key}..."
+        )
+        final_xgb = xgb.XGBRegressor(**{**target_xgb_params, "n_estimators": final_xgb_rounds})
         final_xgb.fit(X_train, y_train, verbose=False)
 
         dtrain_full = lgb.Dataset(X_train, label=y_train)
-        final_lgb = lgb.train(target_lgb_params, dtrain_full, num_boost_round=500)
+        final_lgb = lgb.train(fold_lgb_params, dtrain_full, num_boost_round=final_lgb_rounds)
 
-        # Calibrate Negative Binomial Dispersion (alpha) strictly on OOF predictions (no in-sample bias)
+        # Calibrate Negative Binomial Dispersion (alpha) strictly on rotation OOF CRPS (no garbage-time logpmf skew)
         oof_meta_residuals = meta_learner.predict(stacked_oof)
         oof_df = train_df.iloc[oof_indices]
 
@@ -303,21 +325,31 @@ def train_global_ensemble(
 
         mu_vals = np.clip(mu_vals, 0.001, None)
         true_vals = oof_df[stat_col].values
+        rot_mask = (
+            pd.to_numeric(oof_df["roll_min"], errors="coerce").to_numpy(dtype=float) >= 15.0
+            if "roll_min" in oof_df.columns
+            else np.ones(len(oof_df), dtype=bool)
+        )
+        if int(np.sum(rot_mask)) >= 50:
+            cal_mu = mu_vals[rot_mask]
+            cal_y = true_vals[rot_mask]
+        else:
+            cal_mu = mu_vals
+            cal_y = true_vals
+        if len(cal_mu) > 20000:
+            rng_sub = np.random.default_rng(42)
+            sub_idx = rng_sub.choice(len(cal_mu), size=20000, replace=False)
+            cal_mu = cal_mu[sub_idx]
+            cal_y = cal_y[sub_idx]
 
-        def crps_objective(trial):
-            alpha = trial.suggest_float("alpha", 0.01, 3.0)
-            n_nb = 1.0 / alpha
-            p_nb = 1.0 / (1.0 + alpha * mu_vals)
-            if np.any(p_nb <= 0.0) or np.any(p_nb >= 1.0):
-                return 1e9
-            return float(-np.mean(stats.nbinom.logpmf(true_vals, n_nb, p_nb)))
+        def crps_objective(alpha_val: float) -> float:
+            crps_arr = _compute_crps_batch(cal_mu, cal_y, float(alpha_val), n_iters=1500, rng_seed=42)
+            return float(np.mean(crps_arr))
 
-        logger.info(f"Running Optuna calibration for {target_key} dispersion parameter (alpha)...")
-        optuna.logging.set_verbosity(optuna.logging.WARNING)
-        study = optuna.create_study(direction="minimize")
-        study.optimize(crps_objective, n_trials=20)
-        best_alpha = study.best_params["alpha"]
-        logger.info(f"Target {target_key} Calibrated Dispersion (alpha): {best_alpha:.4f}")
+        logger.info(f"Running deterministic OOF CRPS calibration for {target_key} dispersion parameter (alpha)...")
+        opt_res = minimize_scalar(crps_objective, bounds=(0.02, 1.50), method="bounded", options={"maxiter": 18})
+        best_alpha = float(np.clip(opt_res.x, 0.02, 1.50))
+        logger.info(f"Target {target_key} Calibrated Dispersion (alpha): {best_alpha:.4f} (OOF CRPS={opt_res.fun:.4f})")
 
         os.makedirs(model_dir, exist_ok=True)
         xgb_path = os.path.join(model_dir, f"global_x{target_key}_xgb.json")
@@ -350,4 +382,15 @@ def train_global_ensemble(
 
 
 if __name__ == "__main__":
-    train_global_ensemble()
+    parser = argparse.ArgumentParser(description="Train Global Meta-Ensemble + CRPS Dispersion")
+    parser.add_argument("--train-seasons", nargs="+", default=None)
+    parser.add_argument("--model-dir", default="models")
+    parser.add_argument("--targets", nargs="+", default=None)
+    parser.add_argument("--league", default="NBA")
+    args = parser.parse_args()
+    train_global_ensemble(
+        target_keys=args.targets,
+        train_seasons=args.train_seasons,
+        model_dir=args.model_dir,
+        league=args.league,
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import os
@@ -26,6 +27,7 @@ from src.feature_contract import (
     infer_season_from_timestamp,
 )
 from src.models import get_default_priors
+from src.oms.injury_feed import BLOCKED_INJURY_STATUSES, NBAInjuryFeed
 from src.oms.kalshi_client import KalshiClient
 from src.serving.schemas import FeaturePayload, PredictionItemRequest
 
@@ -347,12 +349,18 @@ class KalshiNBADiscovery:
         team_lookup: Optional[Dict[str, int]] = None,
         history_loader: Optional[Callable[[str, str], pd.DataFrame]] = None,
         matchup_loader: Optional[Callable[[int, int, str, str], Dict[str, float]]] = None,
+        injury_loader: Optional[Callable[[], Any]] = None,
+        teammate_usage_loader: Optional[Callable[[int, str, str], Dict[str, float]]] = None,
+        injury_feed: Optional[NBAInjuryFeed] = None,
     ):
         self.min_history_games = max(1, int(min_history_games))
         self.semaphore_limit = max(1, int(semaphore_limit))
         self.cached_priors = get_default_priors("NBA")
         self._history_loader = history_loader
         self._matchup_loader = matchup_loader
+        self._injury_loader = injury_loader
+        self._teammate_usage_loader = teammate_usage_loader
+        self.injury_feed = injury_feed or NBAInjuryFeed()
 
         self.engine = engine
         if self.engine is None and (
@@ -562,6 +570,102 @@ class KalshiNBADiscovery:
             logger.warning(f"Matchup lookup failed for team={team_id} vs opp={opponent_team_id}: {exc}")
         return defaults
 
+    async def _fetch_injury_map(self) -> Dict[str, Dict[str, Any]]:
+        if self._injury_loader is not None:
+            raw = self._injury_loader()
+            if inspect.isawaitable(raw):
+                raw = await raw
+            return dict(raw or {})
+        return await self.injury_feed.fetch_injuries()
+
+    def _fetch_teammate_usage_map(
+        self, team_id: int, exclude_player_id: str, cutoff_iso: str
+    ) -> Dict[str, float]:
+        if self._teammate_usage_loader is not None:
+            return dict(self._teammate_usage_loader(team_id, exclude_player_id, cutoff_iso) or {})
+        if self.engine is None or not team_id:
+            return {}
+        query = """
+            SELECT g.player_id, COALESCE(AVG(NULLIF(g.usage_rate, 0)), 0.20) AS avg_usg
+            FROM player_game_logs g
+            JOIN games gm ON g.game_id = gm.game_id
+            JOIN players p ON g.player_id = p.master_player_id
+            WHERE p.current_team_id = :team_id
+              AND g.player_id != :exclude_pid
+              AND gm.start_time < :cutoff_time
+              AND COALESCE(g.minutes_played, 0) >= 12.0
+            GROUP BY g.player_id;
+        """
+        try:
+            with self.engine.connect() as conn:
+                rows = conn.execute(
+                    sqlalchemy.text(query),
+                    {
+                        "team_id": int(team_id),
+                        "exclude_pid": str(exclude_player_id),
+                        "cutoff_time": cutoff_iso,
+                    },
+                ).fetchall()
+            return {str(r[0]): float(r[1]) for r in rows if r[1] is not None}
+        except Exception as exc:
+            logger.warning(f"Teammate usage lookup failed for team={team_id}: {exc}")
+            return {}
+
+    def _compute_live_vacated_usage(
+        self,
+        *,
+        player_id: str,
+        team_id: int,
+        player_team_abbr: Optional[str],
+        cutoff_iso: str,
+        injury_map: Optional[Dict[str, Dict[str, Any]]],
+    ) -> float:
+        if not injury_map:
+            return 0.0
+        target_abbr = _normalize_team_abbr(player_team_abbr)
+        usage_by_pid: Optional[Dict[str, float]] = None
+        total_vacated = 0.0
+
+        for cname, inj in injury_map.items():
+            if not isinstance(inj, dict):
+                continue
+            if str(inj.get("status") or "").upper() not in BLOCKED_INJURY_STATUSES:
+                continue
+            tm_info = self.player_name_to_info.get(cname)
+            tm_pid = str((tm_info or {}).get("player_id") or "")
+            if tm_pid and tm_pid == str(player_id):
+                continue
+
+            tm_abbr = _normalize_team_abbr(inj.get("team_abbrev") or (tm_info or {}).get("team_abbrev"))
+            tm_tid = (tm_info or {}).get("team_id") or (self.team_abbr_to_id.get(tm_abbr) if tm_abbr else None)
+
+            same_team = (
+                bool(team_id and tm_tid is not None and int(tm_tid) == int(team_id))
+                or bool(target_abbr and tm_abbr and tm_abbr == target_abbr)
+            )
+            if not same_team:
+                continue
+
+            explicit_usg = inj.get("usage_rate")
+            if explicit_usg is not None:
+                usg = float(explicit_usg)
+            else:
+                if usage_by_pid is None:
+                    usage_by_pid = self._fetch_teammate_usage_map(team_id, player_id, cutoff_iso)
+                if tm_pid and tm_pid in usage_by_pid:
+                    usg = float(usage_by_pid[tm_pid])
+                elif cname in usage_by_pid:
+                    usg = float(usage_by_pid[cname])
+                elif tm_info and tm_info.get("avg_usg") is not None:
+                    usg = float(tm_info["avg_usg"])
+                elif tm_info and tm_info.get("usage_rate") is not None:
+                    usg = float(tm_info["usage_rate"])
+                else:
+                    usg = 0.20
+            total_vacated += max(0.0, usg)
+
+        return float(min(2.0, max(0.0, total_vacated)))
+
     def hydrate_player_features(
         self,
         *,
@@ -572,6 +676,8 @@ class KalshiNBADiscovery:
         opponent_team_id: int,
         cutoff_iso: str,
         is_home_game: Optional[float] = None,
+        player_team_abbr: Optional[str] = None,
+        injury_map: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Builds and validates a v1.0.0 PIT FeaturePayload strictly from historical rows."""
         stat_col = TARGET_METRICS.get(stat_target)
@@ -613,6 +719,13 @@ class KalshiNBADiscovery:
             effective_season = last_season
 
         matchup = self._fetch_pregame_matchup(team_id, opponent_team_id, position, cutoff_iso)
+        vacated_usg = self._compute_live_vacated_usage(
+            player_id=str(player_id),
+            team_id=int(team_id),
+            player_team_abbr=player_team_abbr,
+            cutoff_iso=cutoff_iso,
+            injury_map=injury_map,
+        )
         target_context: Dict[str, Any] = {
             "start_time": cutoff_dt,
             "season": effective_season,
@@ -626,7 +739,7 @@ class KalshiNBADiscovery:
             "opp_pace_factor": matchup["opp_pace_factor"],
             "opp_pos_pts_allowed": matchup["opp_pos_pts_allowed"],
             "pace_differential": matchup["pace_differential"],
-            "vacated_usage": 0.0,
+            "vacated_usage": vacated_usg,
         }
 
         feat_row, _ = build_online_feature_row(
@@ -757,6 +870,7 @@ class KalshiNBADiscovery:
                     "unmatched_players": 0,
                     "missing_features": 0,
                     "skipped_in_play_or_imminent": 0,
+                    "skipped_injured_players": 0,
                     "failed_ladders": 0,
                     "latest_db_game_date": latest_db_game_date,
                     "data_staleness_days": data_staleness_days,
@@ -807,8 +921,11 @@ class KalshiNBADiscovery:
             key=lambda k: (min(_market_summary_spread(p.market_dict) for p in ladders[k]), k[2], k[1], k[0]),
         )
 
+        injury_map = await self._fetch_injury_map()
+
         unmatched_players = 0
         missing_features = 0
+        skipped_injured = 0
         failed_ladders = 0
         selected_ladders: List[Tuple[Tuple[str, str, str], List[ParsedNBAMarket], Dict[str, Any], Dict[str, Any]]] = []
         seen_player_stat_keys: set[Tuple[str, str]] = set()
@@ -817,6 +934,15 @@ class KalshiNBADiscovery:
             try:
                 rungs = sorted(ladders[key], key=lambda r: r.threshold)
                 rep = rungs[0]
+                inj_entry = injury_map.get(rep.player_clean_name)
+                if inj_entry and str(inj_entry.get("status") or "").upper() in BLOCKED_INJURY_STATUSES:
+                    skipped_injured += 1
+                    logger.info(
+                        f"Skipping injured player {rep.player_name} "
+                        f"({inj_entry.get('status')}) for {rep.stat_target} ladder."
+                    )
+                    continue
+
                 resolved = self.resolve_player_and_teams(rep)
                 if resolved is None:
                     unmatched_players += 1
@@ -834,6 +960,8 @@ class KalshiNBADiscovery:
                     opponent_team_id=resolved["opponent_team_id"],
                     cutoff_iso=rep.cutoff_iso,
                     is_home_game=rep.is_home_game,
+                    player_team_abbr=rep.player_team_abbr,
+                    injury_map=injury_map,
                 )
                 if hydrated is None:
                     missing_features += 1
@@ -920,6 +1048,7 @@ class KalshiNBADiscovery:
             "unmatched_players": unmatched_players,
             "missing_features": missing_features,
             "skipped_in_play_or_imminent": skipped_in_play,
+            "skipped_injured_players": skipped_injured,
             "failed_ladders": failed_ladders,
             "latest_db_game_date": latest_db_game_date,
             "data_staleness_days": data_staleness_days,

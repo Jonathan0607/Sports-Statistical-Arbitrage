@@ -202,11 +202,11 @@ def run_optuna_tuning():
         }
     }
     
-    os.makedirs("config", exist_ok=True)
-    with open("config/wnba_model_config_candidate.json", "w") as f:
+    os.makedirs("research/wnba", exist_ok=True)
+    with open("research/wnba/wnba_model_config_candidate.json", "w") as f:
         json.dump(config, f, indent=4)
-        
-    print("Saved candidate config to config/wnba_model_config_candidate.json")
+
+    print("Saved candidate config to research/wnba/wnba_model_config_candidate.json")
 
 if __name__ == "__main__":
     run_optuna_tuning()

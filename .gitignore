@@ -15,10 +15,12 @@ CMakeFiles/
 *.so
 *.dylib
 
-# Dynamic Caches & Logs
+# Dynamic Caches, Runtime Scorecards & Logs
 logs/*
 !logs/.gitkeep
 scrapers/sharp_cache.json
+docs/sandbox_performance.md
+benchmarks/sandbox_performance.json
 
 # Generated Model Artifacts
 models/*.json

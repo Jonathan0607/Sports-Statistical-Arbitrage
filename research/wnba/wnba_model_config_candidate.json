@@ -1,0 +1,28 @@
+{
+    "pts": {
+        "xgb_params": {
+            "max_depth": 2,
+            "learning_rate": 0.03886586985438166,
+            "reg_lambda": 90.84866302192673,
+            "reg_alpha": 13.303107074639152,
+            "subsample": 0.6943141562393597,
+            "colsample_bytree": 0.5634664315705187,
+            "min_child_weight": 14,
+            "n_estimators": 150
+        },
+        "lgb_params": {
+            "objective": "regression_l1",
+            "metric": "mae",
+            "boosting_type": "gbdt",
+            "learning_rate": 0.03886586985438166,
+            "num_leaves": 15,
+            "feature_fraction": 0.5634664315705187,
+            "bagging_fraction": 0.6943141562393597,
+            "bagging_freq": 1,
+            "lambda_l1": 13.303107074639152,
+            "lambda_l2": 90.84866302192673,
+            "random_state": 42,
+            "verbose": -1
+        }
+    }
+}

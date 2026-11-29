@@ -1200,6 +1200,7 @@ def test_discovery_skips_unmatched_and_wires_async_main_e2e():
         "unmatched_players": 1,
         "missing_features": 1,
         "skipped_in_play_or_imminent": 0,
+        "skipped_injured_players": 0,
         "failed_ladders": 0,
         "latest_db_game_date": None,
         "data_staleness_days": None,
