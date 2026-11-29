@@ -30,6 +30,21 @@ class RiskLimits:
     max_daily_loss_usd: float = 15.00
     kill_switch_file: str = ".oms_kill_switch"
 
+    @classmethod
+    def for_equity(cls, equity_usd: float, **overrides: Any) -> "RiskLimits":
+        """Builds equity-scaled micro-stakes risk limits capped at [$1/$2/$10/$5 .. $5/$10/$50/$15]."""
+        eq = max(0.0, float(equity_usd))
+        kwargs: Dict[str, Any] = {
+            "max_order_notional_usd": round(max(1.00, min(5.00, 0.03 * eq)), 2),
+            "max_market_exposure_usd": round(max(2.00, min(10.00, 0.06 * eq)), 2),
+            "max_total_exposure_usd": round(max(10.00, min(50.00, 0.35 * eq)), 2),
+            "max_daily_loss_usd": round(max(5.00, min(15.00, 0.10 * eq)), 2),
+        }
+        for k, v in overrides.items():
+            if v is not None:
+                kwargs[k] = v
+        return cls(**kwargs)
+
 
 class RiskGuardrails:
     """Enforces deterministic hard safety limits outside the ML/Copula pipeline."""

@@ -749,3 +749,175 @@ def test_end_to_end_closed_loop_kalshi_settlement_into_drift_monitor(tmp_path: P
                 assert drift_report["calibration"]["ece"] is not None
 
     asyncio.run(_e2e())
+
+
+# 7. Dynamic Balance Bankroll, Equity-Scaled RiskLimits & Micro-Account Rounding
+def test_dynamic_bankroll_and_equity_scaled_risk_limits(tmp_path: Path):
+    from src.serving.app import create_app
+
+    # Verify RiskLimits scaling on $100, $10,000, and backward-compatible default
+    lim_100 = RiskLimits.for_equity(100.0)
+    assert lim_100.max_order_notional_usd == pytest.approx(3.00)
+    assert lim_100.max_market_exposure_usd == pytest.approx(6.00)
+    assert lim_100.max_total_exposure_usd == pytest.approx(35.00)
+    assert lim_100.max_daily_loss_usd == pytest.approx(10.00)
+
+    lim_10k = RiskLimits.for_equity(10000.0)
+    assert lim_10k.max_order_notional_usd == pytest.approx(5.00)
+    assert lim_10k.max_market_exposure_usd == pytest.approx(10.00)
+    assert lim_10k.max_total_exposure_usd == pytest.approx(50.00)
+    assert lim_10k.max_daily_loss_usd == pytest.approx(15.00)
+
+    lim_def = RiskLimits()
+    assert (lim_def.max_order_notional_usd, lim_def.max_market_exposure_usd) == (5.00, 10.00)
+
+    cli_override = parse_args(["--once", "--bankroll-usd", "250.5"])
+    assert cli_override.bankroll_usd == pytest.approx(250.5)
+
+    # Dynamic $100 balance (10,000 cents) from /portfolio/balance drives /v1/allocate & RiskLimits
+    _, ed_pem = _generate_ed25519_pem()
+    monitor = DriftMonitor(db_url="sqlite:///:memory:")
+    seen_alloc_bankroll: List[float] = []
+
+    class _RecordingPredictor(_StaticPredictor):
+        def allocate(self, req: Any) -> Dict[str, Any]:
+            seen_alloc_bankroll.append(float(req.bankroll_usd))
+            out = super().allocate(req)
+            # Ask for 10 contracts ($4.10 notional > $3.00 cap at $100 equity -> capped to 7 = $2.87)
+            out["dollar_stakes"] = [4.50 for _ in req.candidates]
+            out["allocations"] = [4.50 / req.bankroll_usd for _ in req.candidates]
+            return out
+
+    app = create_app(predictor=_RecordingPredictor(monitor, mu=29.0))
+    submitted: List[Dict[str, Any]] = []
+
+    def kalshi_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/portfolio/balance"):
+            return httpx.Response(200, json={"balance": 10000})  # $100.00 in cents
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            body = json.loads(request.content.decode("utf-8"))
+            submitted.append(body)
+            return httpx.Response(
+                201,
+                json={"order": {"order_id": "ord-100", "client_order_id": body["client_order_id"]}},
+            )
+        return httpx.Response(200, json={"orders": [], "fills": [], "settlements": []})
+
+    now_ms = int(time.time() * 1000)
+    predict_requests = [
+        {
+            "schema_version": FEATURE_SCHEMA_VERSION,
+            "league": "NBA",
+            "stat": "pts",
+            "player_id": "1628983",
+            "thresholds": [24.5],
+            "features": _sample_feature_payload("1628983"),
+        }
+    ]
+    rungs_map = {
+        ("1628983", "pts"): [
+            {
+                "ticker": "KX-DYN-100",
+                "threshold": 25,
+                "orderbook": {"yes_bid_dollars": "0.40", "yes_ask_dollars": "0.46", "timestamp_ms": now_ms},
+            }
+        ]
+    }
+    reconciler = SettlementReconciler(monitor)
+    pricer = LadderPricer(min_edge_bps=300.0)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api_client:
+            async with KalshiClient(
+                env="demo",
+                api_key_id="k1",
+                private_key_pem=ed_pem,
+                transport=httpx.MockTransport(kalshi_handler),
+            ) as kc:
+                return await run_cycle(
+                    kalshi_client=kc,
+                    pricer=pricer,
+                    guardrails=None,
+                    reconciler=reconciler,
+                    inference_url="http://test",
+                    predict_requests=predict_requests,
+                    market_rungs_by_player_stat=rungs_map,
+                    bankroll_usd=None,
+                    dry_run=False,
+                    inference_http_client=api_client,
+                )
+
+    res = asyncio.run(_run())
+    assert res["bankroll_usd"] == pytest.approx(100.0)
+    assert seen_alloc_bankroll == [100.0]
+    assert res["risk_limits"] == {
+        "max_order_notional_usd": 3.00,
+        "max_market_exposure_usd": 6.00,
+        "max_total_exposure_usd": 35.00,
+        "max_daily_loss_usd": 10.00,
+    }
+    assert len(submitted) == 1
+    # 0.41 * 7 = $2.87 <= $3.00 max_order_notional_usd (8 would be $3.28 > $3.00)
+    assert int(submitted[0]["count"]) == 7
+    assert int(submitted[0]["count"]) * 0.41 <= 3.00
+
+
+def test_micro_account_contract_quantization_half_up_and_dust_rejection():
+    from src.serving.app import create_app
+
+    _, ed_pem = _generate_ed25519_pem()
+    monitor = DriftMonitor(db_url="sqlite:///:memory:")
+    now_ms = int(time.time() * 1000)
+
+    pricer = LadderPricer(min_edge_bps=300.0, round_half_up_min_contract=True)
+    cands = pricer.select_optimal_rungs(
+        player_id="1628983",
+        stat_key="pts",
+        mu=28.0,
+        alpha_disp=0.10,
+        zero_inflation_prob=0.01,
+        rungs=[
+            {
+                "ticker": "KX-HALFUP",
+                "threshold": 25,
+                "orderbook": {"yes_bid_dollars": "0.40", "yes_ask_dollars": "0.46", "timestamp_ms": now_ms},
+            },
+            {
+                "ticker": "KX-DUST",
+                "threshold": 35,
+                "orderbook": {"yes_bid_dollars": "0.70", "yes_ask_dollars": "0.72", "timestamp_ms": now_ms},
+            },
+        ],
+    )
+    by_ticker = {c.ticker: c for c in cands}
+
+    class _CustomStakePredictor(_StaticPredictor):
+        def allocate(self, req: Any) -> Dict[str, Any]:
+            out = super().allocate(req)
+            # KX-HALFUP cost=0.41 -> stake=$0.25 (>= 0.5*0.41 = $0.205) -> rounds up to 1
+            # KX-DUST cost=0.29 -> stake=$0.10 (< 0.5*0.29 = $0.145) -> dust rejected (0)
+            stakes = []
+            for c in req.candidates:
+                if c.leg_id == "KX-HALFUP":
+                    stakes.append(0.25)
+                else:
+                    stakes.append(0.10)
+            out["dollar_stakes"] = stakes
+            out["allocations"] = [s / req.bankroll_usd for s in stakes]
+            return out
+
+    app = create_app(predictor=_CustomStakePredictor(monitor, mu=28.0))
+
+    async def _alloc():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api_client:
+            return await pricer.size_with_allocator(
+                cands,
+                inference_url="http://test",
+                bankroll_usd=100.0,
+                http_client=api_client,
+            )
+
+    asyncio.run(_alloc())
+    assert by_ticker["KX-HALFUP"].recommended_count == 1
+    assert by_ticker["KX-DUST"].recommended_count == 0
+

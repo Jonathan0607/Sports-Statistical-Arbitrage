@@ -24,22 +24,37 @@ from src.oms.risk_guardrails import RiskGuardrails, RiskLimits
 logger = logging.getLogger("KalshiOMSRunner")
 
 
+def parse_kalshi_balance_usd(balance_payload: Dict[str, Any]) -> float:
+    """Extracts available cash in USD from Kalshi /portfolio/balance (cents or *_dollars)."""
+    if not isinstance(balance_payload, dict):
+        return 0.0
+    for key in ("available_cash_usd", "balance_dollars", "cash_dollars", "available_balance_dollars"):
+        raw = balance_payload.get(key)
+        if raw is not None and raw != "":
+            return max(0.0, float(raw))
+    raw_cents = balance_payload.get("balance")
+    if raw_cents is not None and raw_cents != "":
+        return max(0.0, float(raw_cents) / 100.0)
+    return 0.0
+
+
 async def run_cycle(
     *,
     kalshi_client: KalshiClient,
     pricer: LadderPricer,
-    guardrails: RiskGuardrails,
+    guardrails: Optional[RiskGuardrails] = None,
     reconciler: SettlementReconciler,
     inference_url: str = "http://localhost:8000",
     predict_requests: Optional[List[Dict[str, Any]]] = None,
     market_rungs_by_player_stat: Optional[Dict[tuple, List[Dict[str, Any]]]] = None,
-    bankroll_usd: float = 1000.0,
+    bankroll_usd: Optional[float] = None,
     dry_run: bool = True,
     inference_http_client: Optional[httpx.AsyncClient] = None,
 ) -> Dict[str, Any]:
     """Executes one complete inference -> ladder pricing -> Kelly allocation -> risk -> OMS cycle."""
     summary: Dict[str, Any] = {
         "dry_run": bool(dry_run),
+        "bankroll_usd": float(bankroll_usd) if bankroll_usd is not None else None,
         "orders_submitted": [],
         "orders_blocked": [],
         "cancelled_on_failsafe": [],
@@ -47,9 +62,11 @@ async def run_cycle(
         "settlements_sync": {},
     }
 
-    if guardrails.is_kill_switch_active():
+    active_guardrails = guardrails or RiskGuardrails(drift_monitor=reconciler.drift_monitor)
+
+    if active_guardrails.is_kill_switch_active():
         if not dry_run:
-            summary["cancelled_on_failsafe"] = await guardrails.enforce_kill_switch_cancel_all(
+            summary["cancelled_on_failsafe"] = await active_guardrails.enforce_kill_switch_cancel_all(
                 kalshi_client
             )
         summary["aborted_reason"] = "kill_switch_active"
@@ -65,7 +82,7 @@ async def run_cycle(
         except Exception as exc:
             logger.error(f"Inference /v1/drift outage ({exc}); cancelling open orders={not dry_run}.")
             if not dry_run:
-                summary["cancelled_on_failsafe"] = await guardrails.handle_inference_failure(
+                summary["cancelled_on_failsafe"] = await active_guardrails.handle_inference_failure(
                     kalshi_client
                 )
             summary["aborted_reason"] = f"inference_drift_outage:{exc}"
@@ -82,6 +99,30 @@ async def run_cycle(
             summary["settlements_sync"] = await reconciler.sync_settlements(kalshi_client)
             return summary
 
+        if bankroll_usd is None:
+            bal_payload = await kalshi_client.get_balance()
+            resolved_bankroll_usd = parse_kalshi_balance_usd(bal_payload)
+        else:
+            resolved_bankroll_usd = float(bankroll_usd)
+
+        summary["bankroll_usd"] = resolved_bankroll_usd
+        if resolved_bankroll_usd <= 0.0:
+            summary["aborted_reason"] = "insufficient_balance"
+            return summary
+
+        if guardrails is None:
+            scaled_limits = RiskLimits.for_equity(resolved_bankroll_usd)
+            active_guardrails = RiskGuardrails(
+                limits=scaled_limits,
+                drift_monitor=reconciler.drift_monitor,
+            )
+        summary["risk_limits"] = {
+            "max_order_notional_usd": active_guardrails.limits.max_order_notional_usd,
+            "max_market_exposure_usd": active_guardrails.limits.max_market_exposure_usd,
+            "max_total_exposure_usd": active_guardrails.limits.max_total_exposure_usd,
+            "max_daily_loss_usd": active_guardrails.limits.max_daily_loss_usd,
+        }
+
         try:
             pred_resp = await client.post(
                 f"{inference_url.rstrip('/')}/v1/predict",
@@ -92,7 +133,7 @@ async def run_cycle(
         except Exception as exc:
             logger.error(f"Inference /v1/predict failure ({exc}); cancelling open orders={not dry_run}.")
             if not dry_run:
-                summary["cancelled_on_failsafe"] = await guardrails.handle_inference_failure(
+                summary["cancelled_on_failsafe"] = await active_guardrails.handle_inference_failure(
                     kalshi_client
                 )
             summary["aborted_reason"] = f"inference_predict_outage:{exc}"
@@ -122,13 +163,13 @@ async def run_cycle(
                 sized_candidates = await pricer.size_with_allocator(
                     all_candidates,
                     inference_url=inference_url,
-                    bankroll_usd=bankroll_usd,
+                    bankroll_usd=resolved_bankroll_usd,
                     http_client=client,
                 )
             except Exception as exc:
                 logger.error(f"Inference /v1/allocate failure ({exc}); cancelling open orders={not dry_run}.")
                 if not dry_run:
-                    summary["cancelled_on_failsafe"] = await guardrails.handle_inference_failure(
+                    summary["cancelled_on_failsafe"] = await active_guardrails.handle_inference_failure(
                         kalshi_client
                     )
                 summary["aborted_reason"] = f"inference_allocate_outage:{exc}"
@@ -140,8 +181,13 @@ async def run_cycle(
             by_ticker = dict(exposure["by_ticker"])
 
             for cand in sized_candidates:
-                req_cnt = max(1, int(cand.recommended_count))
-                decision = guardrails.evaluate_order(
+                req_cnt = int(cand.recommended_count)
+                if req_cnt <= 0:
+                    summary["orders_blocked"].append(
+                        {"ticker": cand.ticker, "reason": "zero_contracts_allocated"}
+                    )
+                    continue
+                decision = active_guardrails.evaluate_order(
                     requested_count=req_cnt,
                     effective_cost=cand.effective_cost,
                     spread=cand.spread,
@@ -300,7 +346,6 @@ async def async_main(args: argparse.Namespace) -> None:
 
     drift_monitor = DriftMonitor()
     pricer = LadderPricer(min_edge_bps=args.min_edge_bps)
-    guardrails = RiskGuardrails(limits=RiskLimits(), drift_monitor=drift_monitor)
     reconciler = SettlementReconciler(
         drift_monitor=drift_monitor,
         auto_report_path="docs/sandbox_performance.md",
@@ -318,9 +363,10 @@ async def async_main(args: argparse.Namespace) -> None:
             res = await run_cycle(
                 kalshi_client=kalshi_client,
                 pricer=pricer,
-                guardrails=guardrails,
+                guardrails=None,
                 reconciler=reconciler,
                 inference_url=args.inference_url,
+                bankroll_usd=args.bankroll_usd,
                 dry_run=dry_run,
             )
             logger.info(f"OMS cycle completed: {res}")
@@ -338,6 +384,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--once", action="store_true", default=False)
     parser.add_argument("--inference-url", default="http://localhost:8000")
     parser.add_argument("--min-edge-bps", type=float, default=300.0)
+    parser.add_argument("--bankroll-usd", type=float, default=None)
     parser.add_argument("--poll-interval", type=float, default=15.0)
     return parser.parse_args(argv)
 

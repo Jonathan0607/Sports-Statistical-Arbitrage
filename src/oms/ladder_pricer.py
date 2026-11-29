@@ -142,6 +142,7 @@ class LadderPricer:
         maker_fee_rate: float = 0.0175,
         fee_multiplier: float = 1.0,
         min_spread_for_maker: float = 0.02,
+        round_half_up_min_contract: bool = True,
     ):
         self.min_edge_bps = float(min_edge_bps)
         self.min_edge_dollars = self.min_edge_bps / 10000.0
@@ -149,6 +150,7 @@ class LadderPricer:
         self.maker_fee_rate = float(maker_fee_rate)
         self.fee_multiplier = float(fee_multiplier)
         self.min_spread_for_maker = float(min_spread_for_maker)
+        self.round_half_up_min_contract = bool(round_half_up_min_contract)
 
     def evaluate_rung(
         self,
@@ -351,7 +353,7 @@ class LadderPricer:
         candidates: List[LadderRungCandidate],
         *,
         inference_url: str = "http://localhost:8000",
-        bankroll_usd: float = 1000.0,
+        bankroll_usd: float,
         kelly_fraction: float = 0.25,
         max_bankroll_fraction: float = 0.05,
         http_client: Optional[httpx.AsyncClient] = None,
@@ -359,11 +361,14 @@ class LadderPricer:
         """Routes selected Kalshi ladder legs through POST /v1/allocate and sets contract counts."""
         if not candidates:
             return []
+        if bankroll_usd is None or float(bankroll_usd) <= 0.0:
+            raise ValueError(f"bankroll_usd must be positive, got {bankroll_usd!r}.")
+        resolved_bankroll = float(bankroll_usd)
 
         req_payload = {
             "schema_version": FEATURE_SCHEMA_VERSION,
             "league": "NBA",
-            "bankroll_usd": float(bankroll_usd),
+            "bankroll_usd": resolved_bankroll,
             "kelly_fraction": float(kelly_fraction),
             "max_bankroll_fraction": float(max_bankroll_fraction),
             "candidates": [
@@ -399,11 +404,25 @@ class LadderPricer:
                 alloc_body = resp.json()
 
         dollar_stakes = alloc_body.get("dollar_stakes", [])
+        kelly_weights = alloc_body.get("allocations", alloc_body.get("kelly_weights", []))
         sized: List[LadderRungCandidate] = []
         for idx, cand in enumerate(candidates):
             dollars = float(dollar_stakes[idx]) if idx < len(dollar_stakes) else 0.0
+            kw = (
+                float(kelly_weights[idx])
+                if idx < len(kelly_weights)
+                else (dollars / resolved_bankroll)
+            )
             unit_outlay = cand.effective_cost + cand.unit_fee
             count = int(math.floor(max(0.0, dollars) / max(unit_outlay, 1e-4)))
+            if (
+                count == 0
+                and self.round_half_up_min_contract
+                and cand.ev_edge >= self.min_edge_dollars
+                and kw > 0.0
+                and dollars >= 0.5 * cand.effective_cost - 1e-9
+            ):
+                count = 1
             cand.allocated_dollars = dollars
             cand.recommended_count = count
             sized.append(cand)
