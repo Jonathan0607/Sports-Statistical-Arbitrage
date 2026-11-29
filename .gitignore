@@ -1,21 +1,45 @@
-# Environments
+# Environment & Secrets
 venv/
 .env
+*.pem
 
-# Cache and Logs
+# Python Caches
 __pycache__/
-*.pyc
-logs/
-*.log
-
-# OS generated files
-.DS_Store
-
-build/
-cpp_core/
-data/
-tests/
-.github/
+*.py[cod]
+*$py.class
 .pytest_cache/
-models/
+
+# C++ Build Artifacts
+build/
+CMakeFiles/
+*.so
+*.dylib
+
+# Dynamic Caches & Logs
+logs/*
+!logs/.gitkeep
+scrapers/sharp_cache.json
+
+# Generated Model Artifacts
+models/*.json
+models/*.txt
+models/*.pkl
+models/wf_fold*/*
+models/wnba_wf_fold*/
+!models/.gitkeep
+
+# Raw Postgres binaries & local databases/logs
 pgdata/
+data/
+*.log
+*.sqlite
+*.db
+
+# Scratch & Local Experiment Files
+pp_headers.json
+scratch_*.py
+sandbox/
+sandbox_models/
+
+# OS Files
+.DS_Store

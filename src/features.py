@@ -3,11 +3,26 @@ import logging
 import pandas as pd
 import numpy as np
 import sqlalchemy
+from src.config import LEAGUE_CONFIG
+from src.feature_contract import (
+    FEATURE_SCHEMA_VERSION,
+    FEATURE_COLUMNS,
+    WNBA_FEATURE_COLUMNS,
+    PLAYER_TIERS,
+    TIER_ORDER,
+    assign_player_tier,
+    get_tier_alpha,
+    compute_causal_player_features,
+    compute_target_rolling_features,
+    build_online_feature_row,
+)
 
 logger = logging.getLogger("ContextualFeatureEngine")
 
 class ContextualFeatureEngine:
-    def __init__(self, db_uri: str = None):
+    def __init__(self, db_uri: str = None, league: str = "NBA"):
+        self.league = league.upper() if league else "NBA"
+        self.regulation_minutes = LEAGUE_CONFIG.get(self.league, LEAGUE_CONFIG["NBA"])["regulation_minutes"]
         self.db_uri = db_uri or os.getenv("POSTGRES_URI", "postgresql+psycopg2://postgres:password@localhost:5432/sports_db")
         if self.db_uri.startswith("postgres://"):
             self.db_uri = self.db_uri.replace("postgres://", "postgresql+psycopg2://", 1)
@@ -34,25 +49,74 @@ class ContextualFeatureEngine:
             pos = "SG"
         return team_id, pos
 
-    def get_co_stars(self, team_id: int, exclude_player_id: str = None) -> list:
+    def get_co_stars(self, team_id: int, exclude_player_id: str = None, target_date: str = None) -> list:
         """
-        Retrieves co-stars for a team.
-        Co-stars are teammates (same team_id) with average minutes > 25 and usage > 25%.
-        Returns a list of dicts containing player_id and their historical avg_usg.
+        Retrieves co-stars for a team strictly point-in-time up to target_date (when provided).
+        Resolves each player's active team strictly from historical game logs prior to target_date
+        rather than mutable players.current_team_id so mid-season trades never leak future rosters.
+        Co-stars are active teammates on team_id with average minutes > 25 and usage > 25%.
         """
         if not team_id:
             return []
-        query = """
-            SELECT g.player_id, AVG(g.minutes_played) as avg_min, AVG(g.usage_rate) as avg_usg
-            FROM player_game_logs g
-            JOIN players p ON g.player_id = p.master_player_id
-            WHERE p.current_team_id = :team_id
+        date_clause = "AND gm.start_time < :target_date" if target_date is not None else ""
+        query = f"""
+            WITH candidate_players AS (
+                SELECT DISTINCT g.player_id
+                FROM player_game_logs g
+                JOIN games gm ON g.game_id = gm.game_id
+                WHERE (gm.home_team_id = :team_id OR gm.away_team_id = :team_id)
+                  {date_clause}
+            ),
+            recent_games AS (
+                SELECT g.player_id, gm.home_team_id, gm.away_team_id, gm.start_time,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY g.player_id
+                           ORDER BY gm.start_time DESC, g.game_id DESC
+                       ) AS rn
+                FROM player_game_logs g
+                JOIN games gm ON g.game_id = gm.game_id
+                JOIN candidate_players cp ON g.player_id = cp.player_id
+                WHERE 1=1
+                  {date_clause}
+            ),
+            exploded AS (
+                SELECT player_id, home_team_id AS cand_team, start_time, rn
+                FROM recent_games
+                WHERE rn <= 5
+                UNION ALL
+                SELECT player_id, away_team_id AS cand_team, start_time, rn
+                FROM recent_games
+                WHERE rn <= 5
+            ),
+            team_ranked AS (
+                SELECT player_id, cand_team,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY player_id
+                           ORDER BY COUNT(*) DESC, MIN(rn) ASC, MAX(start_time) DESC
+                       ) AS team_rank
+                FROM exploded
+                GROUP BY player_id, cand_team
+            ),
+            player_team_as_of AS (
+                SELECT player_id
+                FROM team_ranked
+                WHERE team_rank = 1 AND cand_team = :team_id
+            )
+            SELECT g.player_id, AVG(g.minutes_played) AS avg_min, AVG(g.usage_rate) AS avg_usg
+            FROM player_team_as_of pt
+            JOIN player_game_logs g ON g.player_id = pt.player_id
+            JOIN games gm ON g.game_id = gm.game_id
+            WHERE 1=1
+              {date_clause}
             GROUP BY g.player_id
             HAVING AVG(g.minutes_played) > 25.0 AND AVG(g.usage_rate) > 0.25;
         """
+        params = {"team_id": int(team_id)}
+        if target_date is not None:
+            params["target_date"] = target_date
         try:
             with self.engine.connect() as conn:
-                res = conn.execute(sqlalchemy.text(query), {"team_id": team_id}).fetchall()
+                res = conn.execute(sqlalchemy.text(query), params).fetchall()
             costars = [
                 {"player_id": str(row[0]), "avg_usg": float(row[2])}
                 for row in res
@@ -99,7 +163,10 @@ class ContextualFeatureEngine:
             vacated_usg = 0.0
             for costar_id, costar_usg in co_star_map.items():
                 mins = played_players.get(costar_id, 0.0)
-                if mins < 5.0:
+                # Strict DNP (0.0 minutes / absent from game): using mins < 5.0 would leak
+                # intra-game early injuries/ejections that are unknowable pre-game.
+                # Assumes historical DNP status serves as a proxy for pre-game ruled-out reports.
+                if mins == 0.0:
                     vacated_usg += costar_usg
             return float(vacated_usg)
         except Exception as e:
@@ -113,14 +180,18 @@ class ContextualFeatureEngine:
         If it doesn't, we will fetch the complete history from DB.
         """
         if 'game_id' not in history_df.columns or 'start_time' not in history_df.columns:
-            # Fetch complete history with game dates
+            # Fetch complete history with game dates and season tag
             query = """
-                SELECT g.game_id, gm.start_time, gm.home_team_id, gm.away_team_id,
+                SELECT g.game_id, gm.start_time, gm.season, gm.home_team_id, gm.away_team_id,
                        g.minutes_played, g.points, g.rebounds, g.assists, g.turnovers,
                        g.steals, g.blocks, g.three_pointers_made, g.usage_rate,
+                       g.field_goals_attempted, g.free_throws_attempted, g.plus_minus,
                        COALESCE(t.potential_assists, 0.0) AS potential_assists,
                        COALESCE(t.touches, 0.0) AS touches,
-                       COALESCE(t.avg_defender_distance_ft, 4.5) AS avg_defender_distance_ft
+                       COALESCE(t.passes_made, 0.0) AS passes_made,
+                       COALESCE(t.time_of_possession_sec, 0.0) AS time_of_possession_sec,
+                       COALESCE(t.avg_defender_distance_ft, 4.5) AS avg_defender_distance_ft,
+                       COALESCE(t.shorthanded_points, 0.0) AS shorthanded_points
                 FROM player_game_logs g
                 JOIN games gm ON g.game_id = gm.game_id
                 LEFT JOIN player_tracking_logs t ON g.game_id = t.game_id AND g.player_id = t.player_id
@@ -142,7 +213,11 @@ class ContextualFeatureEngine:
                     df['vacated_usage'] = 0.0
                     df['roll_potential_assists'] = 0.0
                     df['roll_touches'] = 0.0
+                    df['roll_passes_made'] = 0.0
+                    df['roll_time_of_possession_sec'] = 0.0
                     df['roll_defender_distance'] = 4.5
+                    df['is_home_game'] = 0.0
+                    df['pace_differential'] = 0.0
                     return df
                 history_df = df
             except Exception as e:
@@ -157,7 +232,11 @@ class ContextualFeatureEngine:
                 df['vacated_usage'] = 0.0
                 df['roll_potential_assists'] = 0.0
                 df['roll_touches'] = 0.0
+                df['roll_passes_made'] = 0.0
+                df['roll_time_of_possession_sec'] = 0.0
                 df['roll_defender_distance'] = 4.5
+                df['is_home_game'] = 0.0
+                df['pace_differential'] = 0.0
                 return df
         else:
             if target_date:
@@ -167,34 +246,76 @@ class ContextualFeatureEngine:
         df['start_time'] = pd.to_datetime(df['start_time'], utc=True)
         df = df.sort_values('start_time').reset_index(drop=True)
 
-        team_id, position = self.get_player_team_and_pos(player_id)
-        if not team_id:
-            if not df.empty:
-                team_id = int(df.iloc[0]['home_team_id'])
-            else:
-                team_id = 0
+        if 'season' not in df.columns:
+            def infer_season(dt):
+                if pd.isna(dt):
+                    return '2025-26'
+                y, m = dt.year, dt.month
+                return f"{y}-{str(y+1)[-2:]}" if m >= 9 else f"{y-1}-{str(y)[-2:]}"
+            df['season'] = df['start_time'].apply(infer_season)
 
-        # 1. Rest & Back-to-Back features
+        team_id, position = self.get_player_team_and_pos(player_id)
+        if 'team_id' not in df.columns or df['team_id'].isna().all():
+            if 'home_team_id' in df.columns and 'away_team_id' in df.columns and len(df) >= 2:
+                # Infer each game's team causally from pre-game schedule pairs {home, away} across recent history
+                inferred_teams = []
+                homes = df['home_team_id'].astype(int).tolist()
+                aways = df['away_team_id'].astype(int).tolist()
+                for i in range(len(df)):
+                    h_i, a_i = homes[i], aways[i]
+                    win_start = max(0, i - 4)
+                    win_end = min(len(df), i + 2) if i == 0 else i + 1
+                    counts = {h_i: 0, a_i: 0}
+                    for j in range(win_start, win_end):
+                        if homes[j] in counts:
+                            counts[homes[j]] += 1
+                        if aways[j] in counts:
+                            counts[aways[j]] += 1
+                    inferred_teams.append(h_i if counts[h_i] >= counts[a_i] else a_i)
+                df['team_id'] = inferred_teams
+                team_id = int(inferred_teams[-1])
+            else:
+                if not team_id:
+                    team_id = int(df.iloc[0]['home_team_id']) if (not df.empty and 'home_team_id' in df.columns) else 0
+                df['team_id'] = team_id
+        else:
+            fallback_tid = int(team_id) if team_id else (int(df['home_team_id'].iloc[0]) if (not df.empty and 'home_team_id' in df.columns) else 0)
+            df['team_id'] = pd.to_numeric(df['team_id'], errors='coerce').fillna(fallback_tid).astype(int)
+            if not df.empty:
+                team_id = int(df['team_id'].iloc[-1])
+        df['player_id'] = player_id
+
+        # 1. Rest & Back-to-Back features (reset at season boundaries to prevent summer bleedover)
+        if 'is_home_game' not in df.columns or df['is_home_game'].isna().all():
+            if 'home_team_id' in df.columns:
+                df['is_home_game'] = (df['home_team_id'].astype(float) == df['team_id'].astype(float)).astype(float)
+            else:
+                df['is_home_game'] = 0.0
+
         days_rest_list = []
         is_b2b_list = []
         for i in range(len(df)):
-            if i == 0:
+            if i == 0 or (df.loc[i, 'season'] != df.loc[i-1, 'season']):
                 days_rest = 3.0
             else:
-                days_rest = (df.loc[i, 'start_time'] - df.loc[i-1, 'start_time']).days
+                raw_days = (df.loc[i, 'start_time'] - df.loc[i-1, 'start_time']).days
+                days_rest = float(raw_days)
             days_rest_list.append(float(days_rest))
             is_b2b_list.append(1.0 if days_rest == 1 else 0.0)
 
-        df['days_rest'] = days_rest_list
-        df['is_back_to_back'] = is_b2b_list
+        if 'days_rest' not in df.columns or df['days_rest'].isna().all():
+            df['days_rest'] = days_rest_list
+        if 'is_back_to_back' not in df.columns or df['is_back_to_back'].isna().all():
+            df['is_back_to_back'] = is_b2b_list
 
         # 2. Opponent-based features (Bulk query team_matchup_metrics)
         game_ids = df['game_id'].tolist()
-        df['opponent_team_id'] = df.apply(
-            lambda r: int(r['away_team_id']) if int(r['home_team_id']) == team_id else int(r['home_team_id']),
-            axis=1
-        )
-        
+        if 'opponent_team_id' not in df.columns or df['opponent_team_id'].isna().all():
+            df['opponent_team_id'] = df.apply(
+                lambda r: int(r['away_team_id']) if int(r['home_team_id']) == int(r['team_id']) else int(r['home_team_id']),
+                axis=1
+            )
+
         opp_metrics = {}
         if game_ids:
             pos_col = f"points_allowed_vs_{position.lower()}"
@@ -221,33 +342,63 @@ class ContextualFeatureEngine:
             except Exception as e:
                 logger.error(f"Failed to query bulk matchup metrics: {e}")
 
-        # Map opponent metrics to df
+        # Map opponent metrics to df (preserving pre-supplied values if DB returned no match)
         opp_def_rating_list = []
         opp_pace_factor_list = []
         opp_pos_pts_allowed_list = []
+        pace_differential_list = []
         fallback_pos_allowed = {"PG": 24.0, "SG": 22.0, "SF": 21.0, "PF": 22.0, "C": 23.0}
+
+        has_opp_def = 'opp_def_rating' in df.columns
+        has_opp_pace = 'opp_pace_factor' in df.columns
+        has_opp_pos = 'opp_pos_pts_allowed' in df.columns
+        has_pace_diff = 'pace_differential' in df.columns
 
         for _, row in df.iterrows():
             opp_id = int(row['opponent_team_id'])
+            row_team_id = int(row['team_id'])
             g_id = int(row['game_id'])
             metrics = opp_metrics.get((opp_id, g_id))
+            own_metrics = opp_metrics.get((row_team_id, g_id))
+
             if metrics:
                 opp_def_rating_list.append(metrics["opp_def_rating"])
                 opp_pace_factor_list.append(metrics["opp_pace_factor"])
                 opp_pos_pts_allowed_list.append(metrics["opp_pos_pts_allowed"])
             else:
-                opp_def_rating_list.append(115.0)
-                opp_pace_factor_list.append(99.0)
-                opp_pos_pts_allowed_list.append(fallback_pos_allowed.get(position.upper(), 22.0))
+                opp_def_rating_list.append(
+                    float(row['opp_def_rating']) if has_opp_def and pd.notna(row['opp_def_rating']) else (100.0 if self.league == 'WNBA' else 115.0)
+                )
+                opp_pace_factor_list.append(
+                    float(row['opp_pace_factor']) if has_opp_pace and pd.notna(row['opp_pace_factor']) else (80.0 if self.league == 'WNBA' else 99.0)
+                )
+                opp_pos_pts_allowed_list.append(
+                    float(row['opp_pos_pts_allowed']) if has_opp_pos and pd.notna(row['opp_pos_pts_allowed']) else fallback_pos_allowed.get(position.upper(), 22.0)
+                )
+
+            if own_metrics and metrics:
+                pace_differential_list.append(own_metrics["opp_pace_factor"] - metrics["opp_pace_factor"])
+            else:
+                pace_differential_list.append(
+                    float(row['pace_differential']) if has_pace_diff and pd.notna(row['pace_differential']) else 0.0
+                )
 
         df['opp_def_rating'] = opp_def_rating_list
         df['opp_pace_factor'] = opp_pace_factor_list
         df['opp_pos_pts_allowed'] = opp_pos_pts_allowed_list
+        df['pace_differential'] = pace_differential_list
 
-        # 3. Vacated usage feature (Bulk query)
-        co_stars = self.get_co_stars(team_id, exclude_player_id=player_id)
+        # 3. Vacated usage feature (Bulk query; point-in-time bounded by target_date when set)
+        effective_target_date = target_date
+        if effective_target_date is None and not df.empty and 'start_time' in df.columns:
+            effective_target_date = df['start_time'].max().isoformat()
+        try:
+            co_stars = self.get_co_stars(team_id, exclude_player_id=player_id, target_date=effective_target_date)
+        except TypeError:
+            # Backward compatibility for unit tests mocking get_co_stars with 2 positional args
+            co_stars = self.get_co_stars(team_id, exclude_player_id=player_id)
         vacated_usage_list = []
-        
+
         co_star_map = {}
         if isinstance(co_stars, dict):
             co_star_map = co_stars
@@ -274,43 +425,41 @@ class ContextualFeatureEngine:
                         "game_ids": tuple(game_ids),
                         "co_stars": tuple(co_star_ids)
                     }).fetchall()
-                
+
                 played = {}
                 for row in res:
                     g_id, p_id, mins = int(row[0]), str(row[1]), float(row[2])
                     if g_id not in played:
                         played[g_id] = {}
                     played[g_id][p_id] = mins
-                
+
                 for g_id in game_ids:
                     game_played = played.get(g_id, {})
                     vacated_usg = 0.0
                     for costar_id, costar_usg in co_star_map.items():
                         mins = game_played.get(costar_id, 0.0)
-                        if mins < 5.0:
+                        # Strict DNP (0.0 minutes / absent from game) avoids leaking
+                        # intra-game early exits/ejections; proxies pre-game ruled-out status.
+                        if mins == 0.0:
                             vacated_usg += costar_usg
                     vacated_by_game[g_id] = float(vacated_usg)
             except Exception as e:
                 logger.error(f"Failed to query teammate vacated usage: {e}")
 
+        has_vacated = 'vacated_usage' in df.columns
         for _, row in df.iterrows():
             g_id = int(row['game_id'])
-            vacated_usage_list.append(vacated_by_game.get(g_id, 0.0))
+            if g_id in vacated_by_game:
+                vacated_usage_list.append(vacated_by_game[g_id])
+            elif has_vacated and pd.notna(row['vacated_usage']):
+                vacated_usage_list.append(float(row['vacated_usage']))
+            else:
+                vacated_usage_list.append(0.0)
 
         df['vacated_usage'] = vacated_usage_list
 
-        # 4. Rolling tracking features (from player_tracking_logs)
-        for col, default in [('potential_assists', 0.0), ('touches', 0.0), ('avg_defender_distance_ft', 4.5)]:
-            if col not in df.columns:
-                df[col] = default
-            else:
-                df[col] = df[col].fillna(default)
-
-        df['roll_potential_assists'] = df['potential_assists'].shift(1).ewm(alpha=0.3, adjust=False).mean().fillna(0.0)
-        df['roll_touches'] = df['touches'].shift(1).ewm(alpha=0.3, adjust=False).mean().fillna(0.0)
-        df['roll_defender_distance'] = df['avg_defender_distance_ft'].shift(1).ewm(alpha=0.3, adjust=False).mean().fillna(4.5)
-
-        return df
+        # 4. Shared strictly point-in-time causal rolling & tier features
+        return compute_causal_player_features(df, league=self.league)
 
     def build_active_features(self, player_id: str, active_polled_player_ids: list = None, target_date: str = None) -> dict:
         """
@@ -324,12 +473,14 @@ class ContextualFeatureEngine:
                 "opp_def_rating": 115.0,
                 "opp_pace_factor": 99.0,
                 "opp_pos_pts_allowed": 22.0,
-                "vacated_usage": 0.0
+                "vacated_usage": 0.0,
+                "is_home_game": 0.0,
+                "pace_differential": 0.0
             }
 
         # Query upcoming game
         query_game = """
-            SELECT game_id, home_team_id, away_team_id, start_time
+            SELECT game_id, home_team_id, away_team_id, start_time, season
             FROM games
             WHERE (home_team_id = :team_id OR away_team_id = :team_id)
               AND (
@@ -340,9 +491,9 @@ class ContextualFeatureEngine:
             LIMIT 1;
         """
         
-        # Query last game date to compute days_rest
+        # Query last game date and season to compute days_rest strictly within the same season
         query_last_game = """
-            SELECT gm.start_time
+            SELECT gm.start_time, gm.season
             FROM player_game_logs g
             JOIN games gm ON g.game_id = gm.game_id
             WHERE g.player_id = :player_id
@@ -360,17 +511,23 @@ class ContextualFeatureEngine:
             game_row = None
             last_game_row = None
 
-        # 1. Rest days
+        # 1. Rest days (if new season, reset to 3.0)
         if game_row and last_game_row:
             game_time = pd.to_datetime(game_row[3])
             last_game_time = pd.to_datetime(last_game_row[0])
-            days_rest = float((game_time - last_game_time).days)
+            game_season = game_row[4] if len(game_row) > 4 else None
+            last_game_season = last_game_row[1] if len(last_game_row) > 1 else None
+            if game_season and last_game_season and game_season != last_game_season:
+                days_rest = 3.0
+            else:
+                days_rest = float((game_time - last_game_time).days)
         else:
             days_rest = 3.0
         
         is_b2b = 1.0 if days_rest == 1 else 0.0
 
         # 2. Opponent metrics
+        opp_id = 0
         if game_row:
             opp_id = int(game_row[2]) if int(game_row[1]) == team_id else int(game_row[1])
             pos_col = f"points_allowed_vs_{position.lower()}"
@@ -392,27 +549,41 @@ class ContextualFeatureEngine:
             try:
                 with self.engine.connect() as conn:
                     metric_row = conn.execute(sqlalchemy.text(query_metrics), {"opp_id": opp_id, "game_time": game_row[3]}).fetchone()
+                    own_metric_row = conn.execute(sqlalchemy.text(query_metrics), {"opp_id": team_id, "game_time": game_row[3]}).fetchone()
                 if metric_row:
                     opp_def = float(metric_row[0])
                     opp_pace = float(metric_row[1])
                     opp_pos_pts = float(metric_row[2])
                 else:
-                    opp_def = 115.0
-                    opp_pace = 99.0
+                    opp_def = 100.0 if self.league == 'WNBA' else 115.0
+                    opp_pace = 80.0 if self.league == 'WNBA' else 99.0
                     fallback_pos_allowed = {"PG": 24.0, "SG": 22.0, "SF": 21.0, "PF": 22.0, "C": 23.0}
                     opp_pos_pts = fallback_pos_allowed.get(position.upper(), 22.0)
+                    
+                if own_metric_row and metric_row:
+                    pace_diff = float(own_metric_row[1]) - opp_pace
+                else:
+                    pace_diff = 0.0
+                    
             except Exception as e:
                 logger.error(f"Error querying active matchup metrics: {e}")
-                opp_def = 115.0
-                opp_pace = 99.0
+                opp_def = 100.0 if self.league == 'WNBA' else 115.0
+                opp_pace = 80.0 if self.league == 'WNBA' else 99.0
                 opp_pos_pts = 22.0
+                pace_diff = 0.0
         else:
-            opp_def = 115.0
-            opp_pace = 99.0
+            opp_def = 100.0 if self.league == 'WNBA' else 115.0
+            opp_pace = 80.0 if self.league == 'WNBA' else 99.0
             opp_pos_pts = 22.0
+            pace_diff = 0.0
+            
+        is_home_game = 1.0 if game_row and int(game_row[1]) == team_id else 0.0
 
-        # 3. Vacated usage for upcoming game
-        co_stars = self.get_co_stars(team_id, exclude_player_id=player_id)
+        # 3. Vacated usage for upcoming game (point-in-time bounded by target_date)
+        try:
+            co_stars = self.get_co_stars(team_id, exclude_player_id=player_id, target_date=target_date)
+        except TypeError:
+            co_stars = self.get_co_stars(team_id, exclude_player_id=player_id)
         vacated_usage = 0.0
 
         co_star_map = {}
@@ -481,10 +652,12 @@ class ContextualFeatureEngine:
         # 4. Rolling tracking features for the active/upcoming game
         roll_pot_ast = 0.0
         roll_touches = 0.0
+        roll_passes_made = 0.0
+        roll_time_of_possession_sec = 0.0
         roll_def_dist = 4.5
 
         query_tracking = """
-            SELECT t.potential_assists, t.touches, t.avg_defender_distance_ft
+            SELECT t.potential_assists, t.touches, t.passes_made, t.time_of_possession_sec, t.avg_defender_distance_ft, t.shorthanded_points
             FROM player_tracking_logs t
             JOIN games gm ON t.game_id = gm.game_id
             WHERE t.player_id = :player_id
@@ -501,14 +674,22 @@ class ContextualFeatureEngine:
             if track_rows:
                 pot_ast_vals = [float(r[0]) if r[0] is not None else 0.0 for r in track_rows]
                 touch_vals = [float(r[1]) if r[1] is not None else 0.0 for r in track_rows]
-                def_dist_vals = [float(r[2]) if r[2] is not None else 4.5 for r in track_rows]
+                pass_vals = [float(r[2]) if r[2] is not None else 0.0 for r in track_rows]
+                top_vals = [float(r[3]) if r[3] is not None else 0.0 for r in track_rows]
+                def_dist_vals = [float(r[4]) if r[4] is not None else 4.5 for r in track_rows]
+                short_pts_vals = [float(r[5]) if r[5] is not None else 0.0 for r in track_rows]
                 roll_pot_ast = float(np.mean(pot_ast_vals))
                 roll_touches = float(np.mean(touch_vals))
+                roll_passes_made = float(np.mean(pass_vals))
+                roll_time_of_possession_sec = float(np.mean(top_vals))
                 roll_def_dist = float(np.mean(def_dist_vals))
+                roll_shorthanded_points = float(np.mean(short_pts_vals))
         except Exception as e:
             logger.error(f"Error querying active tracking features: {e}")
 
         return {
+            "team_id": float(team_id),
+            "opponent_team_id": float(opp_id),
             "days_rest": days_rest,
             "is_back_to_back": is_b2b,
             "opp_def_rating": opp_def,
@@ -517,5 +698,10 @@ class ContextualFeatureEngine:
             "vacated_usage": float(vacated_usage),
             "roll_potential_assists": roll_pot_ast,
             "roll_touches": roll_touches,
+            "roll_passes_made": roll_passes_made,
+            "roll_time_of_possession_sec": roll_time_of_possession_sec,
             "roll_defender_distance": roll_def_dist,
+            "roll_shorthanded_points": locals().get("roll_shorthanded_points", 0.0),
+            "is_home_game": is_home_game,
+            "pace_differential": pace_diff
         }
